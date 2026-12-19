@@ -2,12 +2,14 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../services/admission_service.dart';
 import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Admissions.
 ///
@@ -41,6 +43,11 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
   /// Principal, administrator and HOD manage admissions.
   bool get _canManage => AuthService.canWrite(_user.role, AppModule.admissions);
   bool get _canEdit => _canManage;
+
+  /// Courses an HOD may pick/filter by: only their department's.
+  List<Map<String, dynamic>> get _scopedCourses => _user.role == AppRole.hod
+      ? _courses.where((c) => c['department_id'] == _user.departmentId).toList()
+      : _courses;
 
   @override
   void initState() {
@@ -79,19 +86,17 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load applications: $e';
+        _error = 'Could not load applications: ${friendlyError(e)}';
       });
     }
   }
 
   List<Map<String, dynamic>> get _filtered {
     var rows = _applications.where((r) => r['is_deleted'] != true).toList();
-    if (_user.role == AppRole.hod && _user.departmentId != null) {
-      // HOD sees only applications for courses in their department.
-      final deptCourseIds = _courses
-          .where((c) => c['department_id'] == _user.departmentId)
-          .map((c) => c['id'] as String)
-          .toSet();
+    if (_user.role == AppRole.hod) {
+      // HOD sees only applications for courses in their department
+      // (none when no department is assigned — fail closed).
+      final deptCourseIds = _scopedCourses.map((c) => c['id']).toSet();
       rows = rows.where((r) => deptCourseIds.contains(r['course_id'])).toList();
     }
     if (_statusFilter != null) {
@@ -110,7 +115,12 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
 
   Map<String, int> get _statusCounts {
     final counts = <String, int>{};
-    for (final row in _applications.where((r) => r['is_deleted'] != true)) {
+    var rows = _applications.where((r) => r['is_deleted'] != true);
+    if (_user.role == AppRole.hod) {
+      final deptCourseIds = _scopedCourses.map((c) => c['id']).toSet();
+      rows = rows.where((r) => deptCourseIds.contains(r['course_id']));
+    }
+    for (final row in rows) {
       final status = row['status'] as String? ?? 'applied';
       counts[status] = (counts[status] ?? 0) + 1;
     }
@@ -168,7 +178,7 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
       context: context,
       builder: (context) => _AdmissionFormDialog(
         existing: existing,
-        courses: _courses,
+        courses: _scopedCourses,
         canEdit: _canEdit,
       ),
     );
@@ -219,7 +229,7 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
       _snack('Application updated.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not update: $e', isError: true);
+      _snack('Could not update: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -321,12 +331,23 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
       );
       final guidance = student['credential_guidance'] as String?;
       _snack(
-        'Student account created — roll number ${student['roll_number']}.'
-        '${guidance == null ? '' : ' $guidance'}',
+        'Student account created — roll number ${student['roll_number']}.',
       );
+      if (guidance != null && mounted) {
+        await showPartialSaveDialog(
+          context,
+          guidance: guidance,
+          onRetry: () => AuthService.instance.createLoginCredentials(
+            email: application['email'] as String? ?? '',
+            password: picked.$3 ?? '',
+            role: AppRole.student,
+            profileId: student['user_id'] as String? ?? '',
+          ),
+        );
+      }
       await _load();
     } on Exception catch (e) {
-      _snack('Could not create account: $e', isError: true);
+      _snack('Could not create account: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -346,7 +367,7 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
       _snack('Application archived.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not archive: $e', isError: true);
+      _snack('Could not archive: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -553,6 +574,9 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (lacksDepartment(_user)) {
+      return const AppShell(title: 'Admissions', body: NoDepartmentView());
+    }
     final rows = _filtered;
     final counts = _statusCounts;
     return AppShell(
@@ -644,7 +668,10 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
                       children: [
                         Expanded(
                           child: DropdownButtonFormField<String>(
-                            initialValue: _statusFilter,
+                            initialValue: safeDropdownValue(_statusFilter, [
+                              null,
+                              ...AdmissionService.statusLabels.keys,
+                            ]),
                             decoration: const InputDecoration(
                               labelText: 'Status',
                             ),
@@ -665,15 +692,19 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
                         const SizedBox(width: 8),
                         Expanded(
                           child: DropdownButtonFormField<String>(
-                            initialValue: _courseFilter,
+                            initialValue: safeDropdownValue(_courseFilter, [
+                              null,
+                              ..._scopedCourses.map((c) => c['id'] as String?),
+                            ]),
                             decoration: const InputDecoration(
                               labelText: 'Course',
+                              hintText: 'Select a course',
                             ),
                             items: [
                               const DropdownMenuItem<String>(
                                 child: Text('All courses'),
                               ),
-                              ..._courses.map(
+                              ..._scopedCourses.map(
                                 (c) => DropdownMenuItem<String>(
                                   value: c['id'] as String,
                                   child: Text(c['name'] as String),
@@ -834,7 +865,12 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
     _previousPercentage = TextEditingController(
       text: e?['previous_percentage']?.toString() ?? '',
     );
-    _courseId = e?['course_id'] as String?;
+    // Guard: an existing course outside the pickable list (e.g. another
+    // department for an HOD) must not be the dropdown's initial value.
+    final existingCourseId = e?['course_id'] as String?;
+    _courseId = widget.courses.any((c) => c['id'] == existingCourseId)
+        ? existingCourseId
+        : null;
     _documents =
         (e?['documents'] as List?)?.map((d) => d.toString()).toList() ?? [];
     _photoName = e?['photo_url'] as String?;
@@ -937,7 +973,7 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _saveError = 'Could not save: $e';
+        _saveError = 'Could not save: ${friendlyError(e)}';
       });
     }
   }
@@ -985,12 +1021,24 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 8),
                   child: Text(
-                    'No courses available — add courses first, then '
-                    'submit the application.',
+                    'No courses available for your department — add '
+                    'courses first, then submit the application.',
                     style: TextStyle(color: AppTheme.error),
                   ),
-                )
-              else
+                ),
+              if (widget.courses.isNotEmpty &&
+                  widget.existing != null &&
+                  _courseId == null)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text(
+                    'This application is for a course outside your '
+                    'department. Select one of your courses to save, '
+                    'or cancel to leave it unchanged.',
+                    style: TextStyle(color: AppTheme.error),
+                  ),
+                ),
+              if (widget.courses.isNotEmpty)
                 DropdownButtonFormField<String>(
                   initialValue: _courseId,
                   decoration: const InputDecoration(labelText: 'Course *'),

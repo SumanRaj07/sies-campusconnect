@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' as sb;
 
 import '../config/supabase_config.dart';
+import '../core/app_errors.dart';
 import '../data/demo_seed.dart';
 
 /// Sync state of the local store against Supabase.
@@ -58,6 +59,43 @@ class DatabaseService extends ChangeNotifier {
       StreamController<SyncStatus>.broadcast();
 
   SyncStatus get syncStatus => _syncStatus;
+
+  String? _lastError;
+
+  /// Friendly message for the most recent permanent (permission / data)
+  /// rejection, or null after the last successful operation. Permanent
+  /// rejections never flip [syncStatus] to offline and are never queued
+  /// for retry — see [isPermanentError].
+  String? get lastError => _lastError;
+
+  void _setLastError(String? message) {
+    if (_lastError == message) return;
+    _lastError = message;
+    notifyListeners();
+  }
+
+  /// Shared failure handling. Only network/timeout failures flip the
+  /// chip to Offline (and, for writes, get queued). Permission/data
+  /// rejections leave the status untouched and surface via [lastError].
+  /// Best-effort operations never touch the chip or the queue.
+  Future<void> _handleFailure(
+    Object e, {
+    required bool bestEffort,
+    String? queueOp,
+    String? queueTable,
+    Map<String, dynamic>? queueData,
+  }) async {
+    if (bestEffort) return;
+    if (isNetworkError(e)) {
+      _setSyncStatus(SyncStatus.offline);
+      if (queueOp != null && queueTable != null && queueData != null) {
+        await _queuePendingOp(queueOp, queueTable, queueData);
+      }
+    } else {
+      _setLastError(friendlyError(e));
+    }
+  }
+
   Stream<SyncStatus> get syncStatusStream => _syncController.stream;
   bool get isDemoMode => SupabaseConfig.isDemoMode;
 
@@ -69,7 +107,20 @@ class DatabaseService extends ChangeNotifier {
   }
 
   Future<void> init() async {
-    if (isDemoMode) await _loadDemoTables();
+    if (isDemoMode) {
+      await _loadDemoTables();
+      return;
+    }
+    // App start with a restored session: flush anything queued while
+    // offline. Without a session the queue is left alone (it is cleared
+    // on logout, so it can only belong to the signed-in user).
+    try {
+      if (sb.Supabase.instance.client.auth.currentSession != null) {
+        await retryPendingOps();
+      }
+    } on Exception {
+      // Startup must never fail because a retry could not run.
+    }
   }
 
   // ------------------------------------------------------------------
@@ -77,12 +128,22 @@ class DatabaseService extends ChangeNotifier {
   // ------------------------------------------------------------------
 
   /// All rows of [table], optionally filtered by exact column matches.
+  ///
+  /// [columns] is an optional PostgREST column list (e.g.
+  /// `'id,title,created_at'`). Pass it whenever a column must NOT reach
+  /// the client — e.g. exam questions for students exclude
+  /// `correct_answer`. Demo mode projects the same columns locally.
+  ///
+  /// [bestEffort] reads (view counts, mark-read) never flip the sync
+  /// chip and never set [lastError] when they fail.
   Future<List<Map<String, dynamic>>> fetchAll(
     String table, {
     Map<String, dynamic>? equals,
     String? orderBy,
     bool ascending = true,
     int? limit,
+    String? columns,
+    bool bestEffort = false,
   }) async {
     if (isDemoMode) {
       await _loadDemoTables();
@@ -104,17 +165,22 @@ class DatabaseService extends ChangeNotifier {
       if (limit != null && rows.length > limit) {
         rows = rows.sublist(0, limit);
       }
-      return rows;
+      return _projectColumns(rows, columns);
     }
     try {
-      var query = sb.Supabase.instance.client.from(table).select();
+      var query = columns == null
+          ? sb.Supabase.instance.client.from(table).select()
+          : sb.Supabase.instance.client.from(table).select(columns);
       if (equals != null) {
         for (final entry in equals.entries) {
           query = query.eq(entry.key, entry.value);
         }
       }
       final res = await query;
-      _setSyncStatus(SyncStatus.synced);
+      if (!bestEffort) {
+        _setSyncStatus(SyncStatus.synced);
+        _setLastError(null);
+      }
       final list = (res as List)
           .map((e) => Map<String, dynamic>.from(e as Map))
           .toList();
@@ -127,14 +193,42 @@ class DatabaseService extends ChangeNotifier {
       }
       if (limit != null && list.length > limit) return list.sublist(0, limit);
       return list;
-    } on Exception {
-      _setSyncStatus(SyncStatus.offline);
+    } on Exception catch (e) {
+      await _handleFailure(e, bestEffort: bestEffort);
       rethrow;
     }
   }
 
-  Future<Map<String, dynamic>?> fetchById(String table, String id) async {
-    final rows = await fetchAll(table, equals: {'id': id}, limit: 1);
+  /// Demo-mode column projection mirroring a PostgREST [columns] list.
+  List<Map<String, dynamic>> _projectColumns(
+    List<Map<String, dynamic>> rows,
+    String? columns,
+  ) {
+    if (columns == null || columns.trim() == '*') return rows;
+    final wanted = columns.split(',').map((c) => c.trim()).toSet();
+    return rows
+        .map(
+          (r) => {
+            for (final entry in r.entries)
+              if (wanted.contains(entry.key)) entry.key: entry.value,
+          },
+        )
+        .toList();
+  }
+
+  Future<Map<String, dynamic>?> fetchById(
+    String table,
+    String id, {
+    String? columns,
+    bool bestEffort = false,
+  }) async {
+    final rows = await fetchAll(
+      table,
+      equals: {'id': id},
+      limit: 1,
+      columns: columns,
+      bestEffort: bestEffort,
+    );
     return rows.isEmpty ? null : rows.first;
   }
 
@@ -144,11 +238,14 @@ class DatabaseService extends ChangeNotifier {
 
   /// Inserts [row] and returns the saved row (with server-generated
   /// fields). Throws on failure — callers must treat a throw as "not
-  /// saved" and show "Pending sync" instead of success.
+  /// saved" and show [friendlyError] instead of success. Only
+  /// network/timeout failures are queued for offline retry;
+  /// permission/data rejections are not.
   Future<Map<String, dynamic>> insert(
     String table,
-    Map<String, dynamic> row,
-  ) async {
+    Map<String, dynamic> row, {
+    bool bestEffort = false,
+  }) async {
     final withId = Map<String, dynamic>.from(row)
       ..putIfAbsent('id', () => _newId(table))
       ..putIfAbsent('created_at', () => DateTime.now().toIso8601String());
@@ -157,10 +254,13 @@ class DatabaseService extends ChangeNotifier {
       _demoTables.putIfAbsent(table, () => []).add(withId);
       final saved = await _persistDemoTables();
       if (!saved) {
-        _setSyncStatus(SyncStatus.pending);
+        if (!bestEffort) _setSyncStatus(SyncStatus.pending);
         throw StateError('Could not persist locally — marked Pending sync.');
       }
-      _setSyncStatus(SyncStatus.synced);
+      if (!bestEffort) {
+        _setSyncStatus(SyncStatus.synced);
+        _setLastError(null);
+      }
       return withId;
     }
     try {
@@ -169,11 +269,19 @@ class DatabaseService extends ChangeNotifier {
           .insert(withId)
           .select()
           .single();
-      _setSyncStatus(SyncStatus.synced);
+      if (!bestEffort) {
+        _setSyncStatus(SyncStatus.synced);
+        _setLastError(null);
+      }
       return Map<String, dynamic>.from(res);
-    } on Exception {
-      _setSyncStatus(SyncStatus.offline);
-      await _queuePendingOp('insert', table, withId);
+    } on Exception catch (e) {
+      await _handleFailure(
+        e,
+        bestEffort: bestEffort,
+        queueOp: 'insert',
+        queueTable: table,
+        queueData: withId,
+      );
       rethrow;
     }
   }
@@ -181,22 +289,26 @@ class DatabaseService extends ChangeNotifier {
   Future<Map<String, dynamic>> update(
     String table,
     String id,
-    Map<String, dynamic> changes,
-  ) async {
+    Map<String, dynamic> changes, {
+    bool bestEffort = false,
+  }) async {
     final withStamp = Map<String, dynamic>.from(changes)
       ..['updated_at'] = DateTime.now().toIso8601String();
     if (isDemoMode) {
       await _loadDemoTables();
       final rows = _demoTables[table] ?? [];
       final index = rows.indexWhere((r) => r['id'] == id);
-      if (index == -1) throw StateError('Record $id not found in $table.');
+      if (index == -1) throw StateError('The record could not be found.');
       rows[index] = {...rows[index], ...withStamp};
       final saved = await _persistDemoTables();
       if (!saved) {
-        _setSyncStatus(SyncStatus.pending);
+        if (!bestEffort) _setSyncStatus(SyncStatus.pending);
         throw StateError('Could not persist locally — marked Pending sync.');
       }
-      _setSyncStatus(SyncStatus.synced);
+      if (!bestEffort) {
+        _setSyncStatus(SyncStatus.synced);
+        _setLastError(null);
+      }
       return rows[index];
     }
     try {
@@ -206,51 +318,78 @@ class DatabaseService extends ChangeNotifier {
           .eq('id', id)
           .select()
           .single();
-      _setSyncStatus(SyncStatus.synced);
+      if (!bestEffort) {
+        _setSyncStatus(SyncStatus.synced);
+        _setLastError(null);
+      }
       return Map<String, dynamic>.from(res);
-    } on Exception {
-      _setSyncStatus(SyncStatus.offline);
-      await _queuePendingOp('update', table, {'id': id, ...withStamp});
+    } on Exception catch (e) {
+      await _handleFailure(
+        e,
+        bestEffort: bestEffort,
+        queueOp: 'update',
+        queueTable: table,
+        queueData: {'id': id, ...withStamp},
+      );
       rethrow;
     }
   }
 
-  Future<void> delete(String table, String id) async {
+  Future<void> delete(
+    String table,
+    String id, {
+    bool bestEffort = false,
+  }) async {
     if (isDemoMode) {
       await _loadDemoTables();
       _demoTables[table]?.removeWhere((r) => r['id'] == id);
       final saved = await _persistDemoTables();
       if (!saved) {
-        _setSyncStatus(SyncStatus.pending);
+        if (!bestEffort) _setSyncStatus(SyncStatus.pending);
         throw StateError('Could not persist locally — marked Pending sync.');
       }
-      _setSyncStatus(SyncStatus.synced);
+      if (!bestEffort) {
+        _setSyncStatus(SyncStatus.synced);
+        _setLastError(null);
+      }
       return;
     }
     try {
       await sb.Supabase.instance.client.from(table).delete().eq('id', id);
-      _setSyncStatus(SyncStatus.synced);
-    } on Exception {
-      _setSyncStatus(SyncStatus.offline);
-      await _queuePendingOp('delete', table, {'id': id});
+      if (!bestEffort) {
+        _setSyncStatus(SyncStatus.synced);
+        _setLastError(null);
+      }
+    } on Exception catch (e) {
+      await _handleFailure(
+        e,
+        bestEffort: bestEffort,
+        queueOp: 'delete',
+        queueTable: table,
+        queueData: {'id': id},
+      );
       rethrow;
     }
   }
 
-  /// Retries queued offline operations against Supabase. Call when
-  /// connectivity returns. Returns the number of operations that synced.
+  /// Retries queued offline operations against Supabase. Runs on app
+  /// start (restored session) and on login; safe to call any time.
+  /// Returns the number of operations that synced.
+  ///
+  /// Operations the server permanently rejects (permission, duplicate,
+  /// invalid data, missing reference) are dropped instead of being
+  /// retried forever, and surfaced via [lastError]. Only network
+  /// failures stay queued.
   Future<int> retryPendingOps() async {
     if (isDemoMode) return 0;
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_kPendingOps);
-    if (raw == null || raw.isEmpty) {
-      _setSyncStatus(SyncStatus.synced);
-      return 0;
-    }
+    if (raw == null || raw.isEmpty) return 0;
     final ops = (jsonDecode(raw) as List)
         .map((e) => Map<String, dynamic>.from(e))
         .toList();
     var synced = 0;
+    var sawNetworkFailure = false;
     final remaining = <Map<String, dynamic>>[];
     for (final op in ops) {
       try {
@@ -260,9 +399,10 @@ class DatabaseService extends ChangeNotifier {
           case 'insert':
             await sb.Supabase.instance.client.from(table).insert(data);
           case 'update':
+            final changes = Map<String, dynamic>.from(data)..remove('id');
             await sb.Supabase.instance.client
                 .from(table)
-                .update(data)
+                .update(changes)
                 .eq('id', data['id'] as String);
           case 'delete':
             await sb.Supabase.instance.client
@@ -271,13 +411,44 @@ class DatabaseService extends ChangeNotifier {
                 .eq('id', data['id'] as String);
         }
         synced++;
-      } on Exception {
-        remaining.add(op);
+      } on Exception catch (e) {
+        if (isNetworkError(e)) {
+          sawNetworkFailure = true;
+          remaining.add(op);
+        } else {
+          // Permanent rejection: drop it, do not retry forever.
+          _setLastError(friendlyError(e));
+        }
       }
     }
     await prefs.setString(_kPendingOps, jsonEncode(remaining));
-    _setSyncStatus(remaining.isEmpty ? SyncStatus.synced : SyncStatus.pending);
+    if (remaining.isEmpty) {
+      _setSyncStatus(SyncStatus.synced);
+    } else {
+      _setSyncStatus(
+        sawNetworkFailure ? SyncStatus.offline : SyncStatus.pending,
+      );
+    }
     return synced;
+  }
+
+  /// Number of operations waiting in the offline queue.
+  Future<int> pendingOpCount() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_kPendingOps);
+    if (raw == null || raw.isEmpty) return 0;
+    return (jsonDecode(raw) as List).length;
+  }
+
+  /// Drops every queued offline operation. Called on logout so one
+  /// user's queued writes can never replay under another account.
+  Future<void> clearPendingOps() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_kPendingOps);
+    _setLastError(null);
+    if (_syncStatus != SyncStatus.synced) {
+      _setSyncStatus(SyncStatus.synced);
+    }
   }
 
   // ------------------------------------------------------------------
@@ -324,6 +495,15 @@ class DatabaseService extends ChangeNotifier {
         : (jsonDecode(raw) as List)
               .map((e) => Map<String, dynamic>.from(e))
               .toList();
+    // Dedup by op + table + id: the newest payload wins, so repeated
+    // offline edits of one record replay once, with the latest values.
+    final id = data['id']?.toString();
+    ops.removeWhere(
+      (o) =>
+          o['op'] == op &&
+          o['table'] == table &&
+          (o['data'] as Map?)?['id']?.toString() == id,
+    );
     ops.add({'op': op, 'table': table, 'data': data});
     await prefs.setString(_kPendingOps, jsonEncode(ops));
   }

@@ -159,11 +159,12 @@ final List<AppRoute> appRoutes = [
   ),
 ];
 
-/// /admin (Principal Control Center) is principal + administrator only.
-/// It is registered with the dashboards module above; this extra guard
-/// keeps teachers/HODs out even though dashboards are otherwise open.
+/// /admin (Principal Control Center) is principal-only. It is registered
+/// with the dashboards module above; this extra guard keeps everyone
+/// else (including the administrator) out, matching the drawer, which
+/// only shows the entry to the principal.
 bool _mayOpenAdmin(AppRole role) {
-  return role == AppRole.principal || role == AppRole.administrator;
+  return role == AppRole.principal;
 }
 
 GoRouter buildRouter() {

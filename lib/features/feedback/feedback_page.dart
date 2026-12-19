@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
@@ -13,6 +14,7 @@ import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../services/feedback_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Faculty feedback page.
 ///
@@ -148,7 +150,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load feedback forms: $e';
+        _error = 'Could not load feedback forms: ${friendlyError(e)}';
       });
     }
   }
@@ -224,7 +226,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
       await file.writeAsString(content);
       _snack('Report saved to ${file.path}');
     } on Exception catch (e) {
-      _snack('Could not save the report: $e', isError: true);
+      _snack('Could not save the report: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -295,13 +297,16 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
       },
     ];
     var saving = false;
+    String? formError;
 
     Future<DateTime?> pickDate(DateTime initial) async {
+      final first = DateTime.now().subtract(const Duration(days: 1));
+      final last = DateTime.now().add(const Duration(days: 365));
       return showDatePicker(
         context: context,
-        initialDate: initial,
-        firstDate: DateTime.now().subtract(const Duration(days: 1)),
-        lastDate: DateTime.now().add(const Duration(days: 365)),
+        initialDate: clampPickerDate(initial, first, last),
+        firstDate: first,
+        lastDate: last,
       );
     }
 
@@ -341,6 +346,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                       initialValue: teacherId,
                       decoration: const InputDecoration(
                         labelText: 'Teacher being reviewed',
+                        hintText: 'Select a teacher',
                       ),
                       items: [
                         for (final t in _teachers)
@@ -360,7 +366,10 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                   else
                     DropdownButtonFormField<String>(
                       initialValue: subjectId,
-                      decoration: const InputDecoration(labelText: 'Subject'),
+                      decoration: const InputDecoration(
+                        labelText: 'Subject',
+                        hintText: 'Select a subject',
+                      ),
                       items: [
                         for (final s in _subjects)
                           DropdownMenuItem(
@@ -423,6 +432,13 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                     value: isAnonymous,
                     onChanged: (v) => setDialogState(() => isAnonymous = v),
                   ),
+                  if (formError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      formError!,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                  ],
                   const SizedBox(height: 8),
                   Text(
                     'Questions (${questions.length})',
@@ -499,9 +515,31 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                       if (teacherId == null ||
                           subjectId == null ||
                           academicYearId == null) {
-                        _snack(
-                          'Choose a teacher, a subject and an academic year.',
-                          isError: true,
+                        setDialogState(
+                          () => formError =
+                              'Choose a teacher, a subject and an '
+                              'academic year.',
+                        );
+                        return;
+                      }
+                      // The teacher must belong to the subject's
+                      // course department.
+                      final teacher = _teachers
+                          .where((t) => t['id'] == teacherId)
+                          .firstOrNull;
+                      final subjectCourseId = _subjectCourseIds[subjectId];
+                      final subjectDeptId = subjectCourseId == null
+                          ? null
+                          : _courseDeptIds[subjectCourseId];
+                      if (teacher != null &&
+                          subjectDeptId != null &&
+                          teacher['department_id'] != subjectDeptId) {
+                        setDialogState(
+                          () => formError =
+                              'The selected teacher is not in the '
+                              'selected subject\'s department. Pick a '
+                              'teacher and subject from the same '
+                              'department.',
                         );
                         return;
                       }
@@ -541,7 +579,10 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                         if (context.mounted) Navigator.of(context).pop(true);
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
-                        _snack('Could not create the form: $e', isError: true);
+                        _snack(
+                          'Could not create the form: ${friendlyError(e)}',
+                          isError: true,
+                        );
                       }
                     },
               child: saving
@@ -577,7 +618,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
     try {
       questions = await _service.questionsFor(form['id'] as String);
     } on Exception catch (e) {
-      _snack('Could not load the form: $e', isError: true);
+      _snack('Could not load the form: ${friendlyError(e)}', isError: true);
       return;
     }
     if (questions.isEmpty) {
@@ -701,7 +742,10 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                         if (context.mounted) Navigator.of(context).pop(true);
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
-                        _snack('Could not submit: $e', isError: true);
+                        _snack(
+                          'Could not submit: ${friendlyError(e)}',
+                          isError: true,
+                        );
                       }
                     },
               child: const Text('Submit feedback'),
@@ -732,7 +776,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
       questions = await _service.questionsFor(form['id'] as String);
       responses = await _service.responsesFor(form['id'] as String);
     } on Exception catch (e) {
-      _snack('Could not load the report: $e', isError: true);
+      _snack('Could not load the report: ${friendlyError(e)}', isError: true);
       return;
     }
     final report = FeedbackService.formReport(
@@ -790,14 +834,18 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
           ),
         ),
         actions: [
-          TextButton(
-            onPressed: () async {
-              Navigator.of(context).pop();
-              final csv = FeedbackService.reportCsv(form: form, report: report);
-              await _saveTextFile('feedback-report-${form['id']}.csv', csv);
-            },
-            child: const Text('Export report (CSV)'),
-          ),
+          if (_canManageForms || _user?.role == AppRole.hod)
+            TextButton(
+              onPressed: () async {
+                Navigator.of(context).pop();
+                final csv = FeedbackService.reportCsv(
+                  form: form,
+                  report: report,
+                );
+                await _saveTextFile('feedback-report-${form['id']}.csv', csv);
+              },
+              child: const Text('Export report (CSV)'),
+            ),
           if (_canManageForms)
             TextButton(
               onPressed: () async {
@@ -814,7 +862,10 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                   _snack('Form deleted.');
                   await _load();
                 } on Exception catch (e) {
-                  _snack('Could not delete: $e', isError: true);
+                  _snack(
+                    'Could not delete: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: const Text(
@@ -837,6 +888,9 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (lacksDepartment(_user)) {
+      return const AppShell(title: 'Feedback', body: NoDepartmentView());
+    }
     if (_isParent) {
       return const AppShell(
         title: 'Feedback',
@@ -1052,6 +1106,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
     return _FacultyReportTab(
       service: _service,
       db: _db,
+      user: _user,
       teacherNames: _teacherNames,
       subjectNames: _subjectNames,
       departmentOfSubject: _departmentOfSubject,
@@ -1066,6 +1121,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
 class _FacultyReportTab extends StatefulWidget {
   final FeedbackService service;
   final DatabaseService db;
+  final User? user;
   final Map<String, String> teacherNames;
   final Map<String, String> subjectNames;
   final String Function(String?) departmentOfSubject;
@@ -1074,6 +1130,7 @@ class _FacultyReportTab extends StatefulWidget {
   const _FacultyReportTab({
     required this.service,
     required this.db,
+    required this.user,
     required this.teacherNames,
     required this.subjectNames,
     required this.departmentOfSubject,
@@ -1101,7 +1158,16 @@ class _FacultyReportTabState extends State<_FacultyReportTab> {
 
   Future<void> _loadTeachers() async {
     try {
-      final teachers = await widget.db.fetchAll('teachers');
+      var teachers = await widget.db.fetchAll('teachers');
+      // Teacher sees only their own report; HOD only their department.
+      final user = widget.user;
+      if (user != null && user.role == AppRole.teacher) {
+        teachers = teachers.where((t) => t['user_id'] == user.id).toList();
+      } else if (user != null && user.role == AppRole.hod) {
+        teachers = teachers
+            .where((t) => t['department_id'] == user.departmentId)
+            .toList();
+      }
       if (!mounted) return;
       setState(() {
         _teachers = teachers;
@@ -1112,7 +1178,10 @@ class _FacultyReportTabState extends State<_FacultyReportTab> {
     } on Exception catch (e) {
       if (!mounted) return;
       setState(() => _loading = false);
-      widget.snack('Could not load teachers: $e', isError: true);
+      widget.snack(
+        'Could not load teachers: ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -1162,7 +1231,10 @@ class _FacultyReportTabState extends State<_FacultyReportTab> {
     } on Exception catch (e) {
       if (!mounted) return;
       setState(() => _loading = false);
-      widget.snack('Could not load the report: $e', isError: true);
+      widget.snack(
+        'Could not load the report: ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -1189,8 +1261,14 @@ class _FacultyReportTabState extends State<_FacultyReportTab> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           DropdownButtonFormField<String>(
-            initialValue: _teacherId,
-            decoration: const InputDecoration(labelText: 'Teacher'),
+            initialValue: safeDropdownValue(
+              _teacherId,
+              _teachers.map((t) => t['id'] as String?),
+            ),
+            decoration: const InputDecoration(
+              labelText: 'Teacher',
+              hintText: 'Select a teacher',
+            ),
             items: [
               for (final t in _teachers)
                 DropdownMenuItem(

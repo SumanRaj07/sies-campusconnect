@@ -5,12 +5,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
 import '../../services/auth_service.dart';
 import '../../services/logbook_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Faculty logbook.
 ///
@@ -88,7 +90,7 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load the logbook. $e';
+        _error = 'Could not load the logbook. ${friendlyError(e)}';
       });
     }
   }
@@ -192,11 +194,15 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
     }
     if (_fromDate != null) {
       final from = LogbookService.dateKey(_fromDate!);
-      rows = rows.where((e) => (e['date'] as String).compareTo(from) >= 0).toList();
+      rows = rows
+          .where((e) => (e['date'] as String).compareTo(from) >= 0)
+          .toList();
     }
     if (_toDate != null) {
       final to = LogbookService.dateKey(_toDate!);
-      rows = rows.where((e) => (e['date'] as String).compareTo(to) <= 0).toList();
+      rows = rows
+          .where((e) => (e['date'] as String).compareTo(to) <= 0)
+          .toList();
     }
     if (_search.isNotEmpty) {
       final q = _search.toLowerCase();
@@ -296,6 +302,9 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
     String? lectureId = existing?['lecture_schedule_id'] as String?;
     String activityType =
         existing?['activity_type'] as String? ?? LogbookActivity.lecture;
+    if (!LogbookActivity.all.contains(activityType)) {
+      activityType = LogbookActivity.lecture;
+    }
     final topicController = TextEditingController(
       text: existing?['topic_covered'] as String? ?? '',
     );
@@ -321,8 +330,7 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
                   children: [
                     if (AuthService.canManage(user.role))
                       DropdownButtonFormField<String>(
-                        initialValue:
-                            _teachers.any((t) => t['id'] == teacherId)
+                        initialValue: _teachers.any((t) => t['id'] == teacherId)
                             ? teacherId
                             : null,
                         decoration: const InputDecoration(labelText: 'Teacher'),
@@ -349,15 +357,17 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
                       ),
                       trailing: OutlinedButton(
                         onPressed: () async {
+                          final first = DateTime.now().subtract(
+                            const Duration(days: 180),
+                          );
+                          final last = DateTime.now().add(
+                            const Duration(days: 7),
+                          );
                           final picked = await showDatePicker(
                             context: context,
-                            initialDate: date,
-                            firstDate: DateTime.now().subtract(
-                              const Duration(days: 180),
-                            ),
-                            lastDate: DateTime.now().add(
-                              const Duration(days: 7),
-                            ),
+                            initialDate: clampPickerDate(date, first, last),
+                            firstDate: first,
+                            lastDate: last,
                           );
                           if (picked != null) {
                             setDialogState(() => date = picked);
@@ -497,9 +507,12 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
       }
       await _load();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not save the entry. $e', isError: true);
+      _showMessage(
+        'Could not save the entry. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -527,7 +540,10 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
       _showMessage('Entry deleted.');
       await _load();
     } on Exception catch (e) {
-      _showMessage('Could not delete the entry. $e', isError: true);
+      _showMessage(
+        'Could not delete the entry. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -550,9 +566,12 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
       _showMessage('Entry verified.');
       await _load();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not verify the entry. $e', isError: true);
+      _showMessage(
+        'Could not verify the entry. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -574,9 +593,12 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
       _showMessage('Entry reviewed.');
       await _load();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not review the entry. $e', isError: true);
+      _showMessage(
+        'Could not review the entry. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -611,7 +633,7 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
       await file.writeAsString(csv);
       _showMessage('CSV saved to ${file.path}');
     } on Exception catch (e) {
-      _showMessage('Could not export CSV. $e', isError: true);
+      _showMessage('Could not export CSV. ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -628,15 +650,16 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
         body: const Center(child: CircularProgressIndicator()),
       );
     }
+    if (lacksDepartment(user)) {
+      return const AppShell(title: 'Faculty Logbook', body: NoDepartmentView());
+    }
     if (!AuthService.canAccess(user.role, AppModule.logbook)) {
       return AppShell(
         title: 'Faculty Logbook',
         body: Padding(
           padding: AppTheme.pagePadding,
           child: AppTheme.card(
-            child: const Text(
-              'You do not have access to the Faculty Logbook.',
-            ),
+            child: const Text('You do not have access to the Faculty Logbook.'),
           ),
         ),
       );
@@ -685,6 +708,17 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
               padding: AppTheme.pagePadding,
               child: ListView(
                 children: [
+                  if (user.role == AppRole.hod) ...[
+                    AppTheme.card(
+                      child: const Text(
+                        'You can view and verify logbook entries from '
+                        'teachers in your department. Entries are '
+                        'created by the teachers themselves.',
+                        style: TextStyle(color: AppTheme.textSecondary),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   _filters(),
                   const SizedBox(height: 12),
                   if (_filteredEntries.isEmpty)
@@ -694,9 +728,7 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
                             ? 'No logbook entries have been recorded yet.'
                             : 'No logbook entries match the current '
                                   'filters.',
-                        style: const TextStyle(
-                          color: AppTheme.textSecondary,
-                        ),
+                        style: const TextStyle(color: AppTheme.textSecondary),
                       ),
                     ),
                   for (final entry in _filteredEntries) _entryCard(entry),
@@ -755,8 +787,14 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
               ],
               Expanded(
                 child: DropdownButtonFormField<String>(
-                  initialValue: _statusFilter,
-                  decoration: const InputDecoration(labelText: 'Status'),
+                  initialValue: safeDropdownValue(_statusFilter, [
+                    null,
+                    ...LogbookStatus.all,
+                  ]),
+                  decoration: const InputDecoration(
+                    labelText: 'Status',
+                    hintText: 'Select a status',
+                  ),
                   items: [
                     const DropdownMenuItem(
                       value: null,
@@ -780,13 +818,19 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
               Expanded(
                 child: OutlinedButton(
                   onPressed: () async {
+                    final first = DateTime.now().subtract(
+                      const Duration(days: 365),
+                    );
+                    final last = DateTime.now();
                     final picked = await showDatePicker(
                       context: context,
-                      initialDate: _fromDate ?? DateTime.now(),
-                      firstDate: DateTime.now().subtract(
-                        const Duration(days: 365),
+                      initialDate: clampPickerDate(
+                        _fromDate ?? last,
+                        first,
+                        last,
                       ),
-                      lastDate: DateTime.now(),
+                      firstDate: first,
+                      lastDate: last,
                     );
                     if (picked != null) {
                       setState(() => _fromDate = picked);
@@ -803,13 +847,19 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
               Expanded(
                 child: OutlinedButton(
                   onPressed: () async {
+                    final first = DateTime.now().subtract(
+                      const Duration(days: 365),
+                    );
+                    final last = DateTime.now();
                     final picked = await showDatePicker(
                       context: context,
-                      initialDate: _toDate ?? DateTime.now(),
-                      firstDate: DateTime.now().subtract(
-                        const Duration(days: 365),
+                      initialDate: clampPickerDate(
+                        _toDate ?? last,
+                        first,
+                        last,
                       ),
-                      lastDate: DateTime.now(),
+                      firstDate: first,
+                      lastDate: last,
                     );
                     if (picked != null) {
                       setState(() => _toDate = picked);

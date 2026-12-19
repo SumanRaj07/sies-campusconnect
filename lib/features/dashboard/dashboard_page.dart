@@ -7,7 +7,9 @@ import '../../models/models.dart';
 import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../services/fee_service.dart';
+import '../../services/notice_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Real role-based dashboard with per-role analytics.
 ///
@@ -55,7 +57,6 @@ class _DashboardPageState extends State<DashboardPage> {
     final courses = await db.fetchAll('courses');
     final schedules = await db.fetchAll('lecture_schedules');
     final attendance = await db.fetchAll('attendance_records');
-    final notices = await db.fetchAll('notices');
     final subjects = await db.fetchAll('subjects');
     final sessions = await db.fetchAll('attendance_sessions');
     final feeRows = await db.fetchAll('student_fees');
@@ -97,10 +98,12 @@ class _DashboardPageState extends State<DashboardPage> {
     var scopedExams = examinations;
 
     String? ownStudentId;
+    Student? ownStudent;
     String? ownTeacherId;
     if (role == AppRole.student) {
       final mine = students.where((s) => s['user_id'] == user.id).toList();
       ownStudentId = mine.isEmpty ? null : mine.first['id'] as String;
+      if (mine.isNotEmpty) ownStudent = Student.fromJson(mine.first);
       scopedStudents = mine;
       // Students never see faculty-wide figures.
       scopedTeachers = [];
@@ -137,6 +140,7 @@ class _DashboardPageState extends State<DashboardPage> {
     } else if (role == AppRole.parent) {
       final child = await auth.childOfParent(user.id);
       ownStudentId = child?.id;
+      ownStudent = child;
       // Parents never see faculty-wide figures.
       scopedTeachers = [];
       if (child != null) {
@@ -426,14 +430,13 @@ class _DashboardPageState extends State<DashboardPage> {
           .length;
     }
 
-    // ---- Latest notices ----
-    final sortedNotices = List<Map<String, dynamic>>.from(notices)
-      ..sort(
-        (a, b) => (b['published_at'] as String? ?? '').compareTo(
-          a['published_at'] as String? ?? '',
-        ),
-      );
-    final latestNotices = sortedNotices.take(3).toList();
+    // ---- Latest notices (audience-filtered: only notices addressed
+    // to this user, pinned first) ----
+    final visibleNotices = await NoticeService.instance.noticesForUser(
+      user,
+      student: ownStudent,
+    );
+    final latestNotices = visibleNotices.take(3).toList();
 
     // ---- Student: pending assignments + latest results ----
     var pendingAssignments = 0;
@@ -532,7 +535,7 @@ class _DashboardPageState extends State<DashboardPage> {
       attendancePct: attendancePct,
       attendanceMarked: totalAttendance,
       attendancePresent: present,
-      noticeCount: notices.length,
+      noticeCount: visibleNotices.length,
       subjectNames: subjectNames,
       courseDept: courseDept,
       ownStudentId: ownStudentId,
@@ -609,6 +612,15 @@ class _DashboardPageState extends State<DashboardPage> {
                   style: const TextStyle(color: AppTheme.textSecondary),
                 ),
                 const SizedBox(height: 16),
+                if (lacksDepartment(AuthService.instance.currentUser)) ...[
+                  AppTheme.card(
+                    child: const Text(
+                      noDepartmentMessage,
+                      style: TextStyle(color: AppTheme.error),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                ],
                 if ((role == AppRole.student || role == AppRole.parent) &&
                     data.ownStudentId == null) ...[
                   AppTheme.card(
@@ -1026,7 +1038,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         ),
                       if (data.latestNotices.isNotEmpty)
                         Text(
-                          '${data.noticeCount} notices published in total.',
+                          '${data.noticeCount} notices for you in total.',
                           style: const TextStyle(color: AppTheme.textSecondary),
                         ),
                     ],

@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
@@ -16,6 +17,7 @@ import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../services/exam_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Examinations page: examination scheduling, marks entry, results,
 /// SGPA/CGPA, question banks, online exams and the human-review
@@ -45,6 +47,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
   List<Map<String, dynamic>> _exams = [];
   List<Map<String, dynamic>> _subjects = [];
   List<Map<String, dynamic>> _divisions = [];
+  List<Map<String, dynamic>> _courses = [];
   List<Map<String, dynamic>> _students = [];
   List<Map<String, dynamic>> _academicYears = [];
   Map<String, String> _subjectNames = {};
@@ -76,6 +79,38 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
 
   bool get _isStudentOrParent =>
       _user?.role == AppRole.student || _user?.role == AppRole.parent;
+
+  /// Subjects/divisions pickable in write forms: HOD/teacher only
+  /// their own department's.
+  List<Map<String, dynamic>> get _scopedSubjects {
+    final user = _user;
+    if (user == null || !AuthService.isDepartmentScoped(user.role)) {
+      return _subjects;
+    }
+    if (user.departmentId == null) return const [];
+    final deptCourseIds = _courses
+        .where((c) => c['department_id'] == user.departmentId)
+        .map((c) => c['id'])
+        .toSet();
+    return _subjects
+        .where((s) => deptCourseIds.contains(s['course_id']))
+        .toList();
+  }
+
+  List<Map<String, dynamic>> get _scopedDivisions {
+    final user = _user;
+    if (user == null || !AuthService.isDepartmentScoped(user.role)) {
+      return _divisions;
+    }
+    if (user.departmentId == null) return const [];
+    final deptCourseIds = _courses
+        .where((c) => c['department_id'] == user.departmentId)
+        .map((c) => c['id'])
+        .toSet();
+    return _divisions
+        .where((d) => deptCourseIds.contains(d['course_id']))
+        .toList();
+  }
 
   @override
   void initState() {
@@ -160,6 +195,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
         _exams = exams;
         _subjects = subjects;
         _divisions = divisions;
+        _courses = courses;
         _students = students;
         _academicYears = academicYears;
         _subjectNames = {
@@ -200,7 +236,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load examinations: $e';
+        _error = 'Could not load examinations: ${friendlyError(e)}';
       });
     }
   }
@@ -263,7 +299,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
       await file.writeAsBytes(bytes);
       _snack('Saved to ${file.path}');
     } on Exception catch (e) {
-      _snack('Could not save the file: $e', isError: true);
+      _snack('Could not save the file: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -334,6 +370,9 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (lacksDepartment(_user)) {
+      return const AppShell(title: 'Examinations', body: NoDepartmentView());
+    }
     final tabs = <Tab>[
       const Tab(text: 'Examinations'),
       if (_isStaff) const Tab(text: 'Question Bank'),
@@ -554,12 +593,23 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
     final durationController = TextEditingController(text: '60');
     final formKey = GlobalKey<FormState>();
     String examType = 'internal';
-    String? subjectId = _subjects.isEmpty
+    final scopedSubjects = _scopedSubjects;
+    final scopedDivisions = _scopedDivisions;
+    String? subjectId = scopedSubjects.isEmpty
         ? null
-        : _subjects.first['id'] as String;
-    String? divisionId = _divisions.isEmpty
+        : scopedSubjects.first['id'] as String;
+    final subjectCourseId = scopedSubjects.isEmpty
         ? null
-        : _divisions.first['id'] as String;
+        : scopedSubjects.first['course_id'];
+    final matchingDivisions = scopedDivisions
+        .where((d) => d['course_id'] == subjectCourseId)
+        .toList();
+    String? divisionId = matchingDivisions.isNotEmpty
+        ? matchingDivisions.first['id'] as String
+        : (scopedDivisions.isEmpty
+              ? null
+              : scopedDivisions.first['id'] as String);
+    String? formError;
     String? academicYearId = _academicYears.isEmpty
         ? null
         : (_academicYears
@@ -614,17 +664,20 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                         setDialogState(() => examType = v ?? 'internal'),
                   ),
                   const SizedBox(height: 12),
-                  if (_subjects.isEmpty)
+                  if (scopedSubjects.isEmpty)
                     const Text(
-                      'No subjects exist yet — add a subject before creating an examination.',
+                      'No subjects in your department yet — add a subject before creating an examination.',
                       style: TextStyle(color: AppTheme.warning),
                     )
                   else
                     DropdownButtonFormField<String>(
                       initialValue: subjectId,
-                      decoration: const InputDecoration(labelText: 'Subject'),
+                      decoration: const InputDecoration(
+                        labelText: 'Subject',
+                        hintText: 'Select a subject',
+                      ),
                       items: [
-                        for (final s in _subjects)
+                        for (final s in scopedSubjects)
                           DropdownMenuItem(
                             value: s['id'] as String,
                             child: Text(s['name'] as String),
@@ -633,17 +686,20 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                       onChanged: (v) => setDialogState(() => subjectId = v),
                     ),
                   const SizedBox(height: 12),
-                  if (_divisions.isEmpty)
+                  if (scopedDivisions.isEmpty)
                     const Text(
-                      'No divisions exist yet — add a division before creating an examination.',
+                      'No divisions in your department yet — add a division before creating an examination.',
                       style: TextStyle(color: AppTheme.warning),
                     )
                   else
                     DropdownButtonFormField<String>(
                       initialValue: divisionId,
-                      decoration: const InputDecoration(labelText: 'Division'),
+                      decoration: const InputDecoration(
+                        labelText: 'Division',
+                        hintText: 'Select a division',
+                      ),
                       items: [
-                        for (final d in _divisions)
+                        for (final d in scopedDivisions)
                           DropdownMenuItem(
                             value: d['id'] as String,
                             child: Text(
@@ -713,6 +769,13 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                       labelText: 'Hall / venue',
                     ),
                   ),
+                  if (formError != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      formError!,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
@@ -722,13 +785,17 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                     ),
                     trailing: TextButton(
                       onPressed: () async {
+                        final first = DateTime.now();
+                        final last = first.add(const Duration(days: 365));
                         final date = await showDatePicker(
                           context: context,
-                          initialDate: scheduledAt,
-                          firstDate: DateTime.now(),
-                          lastDate: DateTime.now().add(
-                            const Duration(days: 365),
+                          initialDate: clampPickerDate(
+                            scheduledAt,
+                            first,
+                            last,
                           ),
+                          firstDate: first,
+                          lastDate: last,
                         );
                         if (date == null) return;
                         if (!context.mounted) return;
@@ -785,9 +852,27 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                       if (subjectId == null ||
                           divisionId == null ||
                           academicYearId == null) {
-                        _snack(
-                          'Choose a subject, division and academic year.',
-                          isError: true,
+                        setDialogState(
+                          () => formError =
+                              'Choose a subject, division and academic '
+                              'year.',
+                        );
+                        return;
+                      }
+                      final subject = _subjects
+                          .where((s) => s['id'] == subjectId)
+                          .firstOrNull;
+                      final division = _divisions
+                          .where((d) => d['id'] == divisionId)
+                          .firstOrNull;
+                      if (subject != null &&
+                          division != null &&
+                          subject['course_id'] != division['course_id']) {
+                        setDialogState(
+                          () => formError =
+                              'The selected subject does not belong to '
+                              'the selected division\'s course. Pick a '
+                              'subject and division from the same course.',
                         );
                         return;
                       }
@@ -816,7 +901,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
                         _snack(
-                          'Could not save the examination: $e',
+                          'Could not save the examination: ${friendlyError(e)}',
                           isError: true,
                         );
                       }
@@ -1040,7 +1125,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                   );
                   await _load();
                 } on Exception catch (e) {
-                  _snack('Could not update results: $e', isError: true);
+                  _snack(
+                    'Could not update results: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: Text(
@@ -1053,7 +1141,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                 Navigator.of(context).pop();
                 await _exportMyMarkSheet(exam);
               },
-              child: const Text('Mark sheet (PDF)'),
+              child: const Text('My result (PDF)'),
             ),
           if (_isStaff && canManage)
             TextButton(
@@ -1071,7 +1159,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                   _snack('Examination deleted.');
                   await _load();
                 } on Exception catch (e) {
-                  _snack('Could not delete: $e', isError: true);
+                  _snack(
+                    'Could not delete: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: const Text(
@@ -1208,7 +1299,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                 );
                 if (context.mounted) Navigator.of(context).pop(true);
               } on Exception catch (e) {
-                _snack('Could not save marks: $e', isError: true);
+                _snack(
+                  'Could not save marks: ${friendlyError(e)}',
+                  isError: true,
+                );
               }
             },
             child: const Text('Save marks'),
@@ -1237,7 +1331,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
     try {
       questions = await _service.questionsForExam(exam['id'] as String);
     } on Exception catch (e) {
-      _snack('Could not load the exam: $e', isError: true);
+      _snack('Could not load the exam: ${friendlyError(e)}', isError: true);
       return;
     }
     if (questions.isEmpty) {
@@ -1283,7 +1377,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
     try {
       questions = await _service.questionsForExam(exam['id'] as String);
     } on Exception catch (e) {
-      _snack('Could not load questions: $e', isError: true);
+      _snack('Could not load questions: ${friendlyError(e)}', isError: true);
       return;
     }
     final descriptive = questions
@@ -1389,7 +1483,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                 );
                 if (context.mounted) Navigator.of(context).pop(true);
               } on Exception catch (e) {
-                _snack('Could not save the evaluation: $e', isError: true);
+                _snack(
+                  'Could not save the evaluation: ${friendlyError(e)}',
+                  isError: true,
+                );
               }
             },
             child: const Text('Save evaluation'),
@@ -1409,7 +1506,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
 
   Widget _buildQuestionBankTab() {
     return _QuestionBankTab(
-      subjects: _subjects,
+      subjects: _scopedSubjects,
       subjectNames: _subjectNames,
       user: _user,
       onChanged: _load,
@@ -1707,7 +1804,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                 );
                 if (context.mounted) Navigator.of(context).pop(true);
               } on Exception catch (e) {
-                _snack('Could not flag the submission: $e', isError: true);
+                _snack(
+                  'Could not flag the submission: ${friendlyError(e)}',
+                  isError: true,
+                );
               }
             },
             child: const Text('Flag'),
@@ -1790,7 +1890,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                   );
                   if (context.mounted) Navigator.of(context).pop(true);
                 } on Exception catch (e) {
-                  _snack('Could not save the review: $e', isError: true);
+                  _snack(
+                    'Could not save the review: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: const Text('Save review'),
@@ -1880,7 +1983,10 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
     } on Exception catch (e) {
       if (!mounted) return;
       setState(() => _loading = false);
-      widget.snack('Could not load question banks: $e', isError: true);
+      widget.snack(
+        'Could not load question banks: ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -1928,7 +2034,10 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
                 );
                 if (context.mounted) Navigator.of(context).pop(true);
               } on Exception catch (e) {
-                widget.snack('Could not create the bank: $e', isError: true);
+                widget.snack(
+                  'Could not create the bank: ${friendlyError(e)}',
+                  isError: true,
+                );
               }
             },
             child: const Text('Create'),
@@ -2110,7 +2219,10 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
                   );
                   if (context.mounted) Navigator.of(context).pop(true);
                 } on Exception catch (e) {
-                  widget.snack('Could not add the question: $e', isError: true);
+                  widget.snack(
+                    'Could not add the question: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: const Text('Add question'),
@@ -2140,7 +2252,10 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
       widget.snack('Imported $count question(s) into the exam.');
       await widget.onChanged();
     } on Exception catch (e) {
-      widget.snack('Could not import the bank: $e', isError: true);
+      widget.snack(
+        'Could not import the bank: ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -2161,8 +2276,14 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
             )
           else
             DropdownButtonFormField<String>(
-              initialValue: _subjectId,
-              decoration: const InputDecoration(labelText: 'Subject'),
+              initialValue: safeDropdownValue(
+                _subjectId,
+                widget.subjects.map((s) => s['id'] as String?),
+              ),
+              decoration: const InputDecoration(
+                labelText: 'Subject',
+                hintText: 'Select a subject',
+              ),
               items: [
                 for (final s in widget.subjects)
                   DropdownMenuItem(
@@ -2188,9 +2309,13 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
                         style: TextStyle(color: AppTheme.textSecondary),
                       )
                     : DropdownButtonFormField<String>(
-                        initialValue: _bankId,
+                        initialValue: safeDropdownValue(
+                          _bankId,
+                          _banks.map((b) => b['id'] as String?),
+                        ),
                         decoration: const InputDecoration(
                           labelText: 'Question bank',
+                          hintText: 'Select a question bank',
                         ),
                         items: [
                           for (final b in _banks)
@@ -2319,7 +2444,7 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
                                         await _load();
                                       } on Exception catch (e) {
                                         widget.snack(
-                                          'Could not delete: $e',
+                                          'Could not delete: ${friendlyError(e)}',
                                           isError: true,
                                         );
                                       }
@@ -2459,7 +2584,7 @@ class _OnlineExamAttemptState extends State<_OnlineExamAttempt> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Could not submit: $e'),
+            content: Text('Could not submit: ${friendlyError(e)}'),
             backgroundColor: AppTheme.error,
           ),
         );

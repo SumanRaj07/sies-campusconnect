@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../services/auth_service.dart';
@@ -12,6 +13,7 @@ import '../../services/report_service.dart';
 import '../../services/student_service.dart';
 import '../../services/teacher_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Reports.
 ///
@@ -259,10 +261,17 @@ class _ReportsPageState extends State<ReportsPage> {
         feedbackResponses = feedbackResponses
             .where((r) => formIds.contains(r['form_id']))
             .toList();
-        // Events are denied for parents.
+        // Events are denied for parents; draft (unpublished) events
+        // are excluded for everyone who cannot manage events.
         if (!AuthService.canAccess(role, AppModule.events)) {
           events = [];
           eventAttendance = [];
+        } else if (!AuthService.canWrite(role, AppModule.events)) {
+          events = events.where((e) => e['is_published'] == true).toList();
+          final keptIds = events.map((e) => e['id']).toSet();
+          eventAttendance = eventAttendance
+              .where((r) => keptIds.contains(r['event_id']))
+              .toList();
         }
         assignments = assignments.where((a) {
           if (AuthService.isDepartmentScoped(role)) {
@@ -345,7 +354,7 @@ class _ReportsPageState extends State<ReportsPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load report data: $e';
+        _error = 'Could not load report data: ${friendlyError(e)}';
       });
     }
   }
@@ -1043,7 +1052,7 @@ class _ReportsPageState extends State<ReportsPage> {
       );
       if (path != null) _snack('CSV saved (${_rows.length} row(s)).');
     } on Exception catch (e) {
-      _snack('Could not save the CSV: $e', isError: true);
+      _snack('Could not save the CSV: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -1063,16 +1072,22 @@ class _ReportsPageState extends State<ReportsPage> {
       );
       if (path != null) _snack('PDF saved (${_rows.length} row(s)).');
     } on Exception catch (e) {
-      _snack('Could not save the PDF: $e', isError: true);
+      _snack('Could not save the PDF: ${friendlyError(e)}', isError: true);
     }
   }
 
   Future<void> _pickDate({required bool from}) async {
+    final first = DateTime(2020);
+    final last = DateTime(2035);
     final picked = await showDatePicker(
       context: context,
-      initialDate: (from ? _fromDate : _toDate) ?? DateTime.now(),
-      firstDate: DateTime(2020),
-      lastDate: DateTime(2035),
+      initialDate: clampPickerDate(
+        (from ? _fromDate : _toDate) ?? DateTime.now(),
+        first,
+        last,
+      ),
+      firstDate: first,
+      lastDate: last,
     );
     if (picked == null) return;
     setState(() {
@@ -1087,6 +1102,9 @@ class _ReportsPageState extends State<ReportsPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (lacksDepartment(_user)) {
+      return const AppShell(title: 'Reports', body: NoDepartmentView());
+    }
     return AppShell(
       title: 'Reports',
       body: _loading
@@ -1209,7 +1227,10 @@ class _ReportsPageState extends State<ReportsPage> {
                         if (AuthService.isStaff(_user.role)) ...[
                           const SizedBox(height: 12),
                           DropdownButtonFormField<String>(
-                            initialValue: _departmentFilter,
+                            initialValue: safeDropdownValue(_departmentFilter, [
+                              null,
+                              ..._departments.map((d) => d['id'] as String?),
+                            ]),
                             decoration: const InputDecoration(
                               labelText: 'Department (optional)',
                             ),
@@ -1242,7 +1263,16 @@ class _ReportsPageState extends State<ReportsPage> {
                           const SizedBox(height: 12),
                           DropdownButtonFormField<String>(
                             key: ValueKey(_departmentFilter),
-                            initialValue: _courseFilter,
+                            initialValue: safeDropdownValue(_courseFilter, [
+                              null,
+                              ..._courses
+                                  .where(
+                                    (c) =>
+                                        _departmentFilter == null ||
+                                        c['department_id'] == _departmentFilter,
+                                  )
+                                  .map((c) => c['id'] as String?),
+                            ]),
                             decoration: const InputDecoration(
                               labelText: 'Course (optional)',
                             ),
@@ -1283,7 +1313,19 @@ class _ReportsPageState extends State<ReportsPage> {
                               Expanded(
                                 child: DropdownButtonFormField<String>(
                                   key: ValueKey(_courseFilter),
-                                  initialValue: _divisionFilter,
+                                  initialValue: safeDropdownValue(
+                                    _divisionFilter,
+                                    [
+                                      null,
+                                      ..._divisions
+                                          .where(
+                                            (d) =>
+                                                _courseFilter == null ||
+                                                d['course_id'] == _courseFilter,
+                                          )
+                                          .map((d) => d['id'] as String?),
+                                    ],
+                                  ),
                                   decoration: const InputDecoration(
                                     labelText: 'Division (optional)',
                                   ),
@@ -1313,7 +1355,10 @@ class _ReportsPageState extends State<ReportsPage> {
                               const SizedBox(width: 8),
                               Expanded(
                                 child: DropdownButtonFormField<int>(
-                                  initialValue: _semesterFilter,
+                                  initialValue: safeDropdownValue(
+                                    _semesterFilter,
+                                    [null, 1, 2, 3, 4, 5, 6],
+                                  ),
                                   decoration: const InputDecoration(
                                     labelText: 'Semester (optional)',
                                   ),
@@ -1355,6 +1400,32 @@ class _ReportsPageState extends State<ReportsPage> {
                       ],
                     ),
                   ),
+                  if (_canExport) ...[
+                    const SizedBox(height: 16),
+                    Row(
+                      children: [
+                        ElevatedButton.icon(
+                          onPressed: _generated ? _downloadPdf : null,
+                          icon: const Icon(Icons.picture_as_pdf_outlined),
+                          label: const Text('Download PDF'),
+                        ),
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                          onPressed: _generated ? _downloadCsv : null,
+                          icon: const Icon(Icons.table_chart_outlined),
+                          label: const Text('Download CSV'),
+                        ),
+                      ],
+                    ),
+                    if (!_generated)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 8),
+                        child: Text(
+                          'Generate the report first to enable downloads.',
+                          style: TextStyle(color: AppTheme.textSecondary),
+                        ),
+                      ),
+                  ],
                   const SizedBox(height: 16),
                   if (_generated) ...[
                     Text(
@@ -1365,23 +1436,6 @@ class _ReportsPageState extends State<ReportsPage> {
                       _subtitle,
                       style: const TextStyle(color: AppTheme.textSecondary),
                     ),
-                    const SizedBox(height: 8),
-                    if (_canExport)
-                      Row(
-                        children: [
-                          ElevatedButton.icon(
-                            onPressed: _downloadPdf,
-                            icon: const Icon(Icons.picture_as_pdf_outlined),
-                            label: const Text('Download PDF'),
-                          ),
-                          const SizedBox(width: 8),
-                          OutlinedButton.icon(
-                            onPressed: _downloadCsv,
-                            icon: const Icon(Icons.table_chart_outlined),
-                            label: const Text('Download CSV'),
-                          ),
-                        ],
-                      ),
                     const SizedBox(height: 12),
                     if (_rows.isEmpty)
                       AppTheme.card(

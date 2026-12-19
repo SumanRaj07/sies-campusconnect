@@ -293,7 +293,7 @@ const List<DrawerEntry> _allDrawerEntries = [
     module: AppModule.dashboards,
   ),
   DrawerEntry(
-    label: 'Admin',
+    label: 'Control Center',
     icon: Icons.admin_panel_settings_outlined,
     route: '/admin',
     module: AppModule.dashboards,
@@ -307,9 +307,12 @@ const List<DrawerEntry> _allDrawerEntries = [
 ];
 
 List<DrawerEntry> drawerEntriesFor(AppRole role) {
-  return _allDrawerEntries
-      .where((e) => AuthService.canAccess(role, e.module))
-      .toList();
+  return _allDrawerEntries.where((e) {
+    // Principal Control Center is principal-only: nobody else (not even
+    // the administrator) gets a drawer entry that dead-ends.
+    if (e.route == '/admin') return role == AppRole.principal;
+    return AuthService.canAccess(role, e.module);
+  }).toList();
 }
 
 /// "Demo mode" banner shown at the top of every authenticated screen when
@@ -353,12 +356,27 @@ class SyncStatusChip extends StatelessWidget {
       listenable: DatabaseService.instance,
       builder: (context, _) {
         final status = DatabaseService.instance.syncStatus;
-        final (label, color) = switch (status) {
-          SyncStatus.synced => ('Synced', AppTheme.success),
-          SyncStatus.pending => ('Pending sync', AppTheme.warning),
-          SyncStatus.offline => ('Offline', AppTheme.error),
+        // Offline (no connection, will retry) is distinct from a sync
+        // error; never surface raw error text here.
+        final (label, color, tip) = switch (status) {
+          SyncStatus.synced => (
+            'Synced',
+            AppTheme.success,
+            'All changes are synced.',
+          ),
+          SyncStatus.pending => (
+            'Pending sync',
+            AppTheme.warning,
+            'Changes are saved on this device and will sync soon.',
+          ),
+          SyncStatus.offline => (
+            'Offline',
+            AppTheme.error,
+            'No connection. Changes are saved on this device and will '
+                'sync when you are back online.',
+          ),
         };
-        return AppTheme.statusChip(label, color);
+        return Tooltip(message: tip, child: AppTheme.statusChip(label, color));
       },
     );
   }

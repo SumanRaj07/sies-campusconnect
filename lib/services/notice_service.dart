@@ -156,9 +156,10 @@ class NoticeService {
     for (final notice in notices) {
       final expired = isExpired(notice);
       final isStaff = AuthService.isStaff(user.role);
-      final canManage =
-          AuthService.canManage(user.role) ||
-          notice['author_user_id'] == user.id;
+      final canManage = AuthService.canManageOwnContent(
+        user,
+        notice['author_user_id'] as String?,
+      );
       if (expired && !isStaff) continue;
       final noticeTargets = targets[notice['id'] as String] ?? [];
       if (!canManage &&
@@ -234,14 +235,19 @@ class NoticeService {
     }
   }
 
-  /// Only the author, principal or administrator may change a notice.
+  /// Only a staff author, the principal or an administrator may change
+  /// a notice. A student/parent id on a notice never grants this.
   void _requireCanManageNotice(
     User user,
     Map<String, dynamic> notice,
     String action,
   ) {
-    if (AuthService.canManage(user.role)) return;
-    if (notice['author_user_id'] == user.id) return;
+    if (AuthService.canManageOwnContent(
+      user,
+      notice['author_user_id'] as String?,
+    )) {
+      return;
+    }
     throw StateError(
       'You can only $action your own notices. This notice belongs to '
       'someone else.',
@@ -373,14 +379,16 @@ class NoticeService {
     );
   }
 
-  /// Increments the view count. Failures are swallowed: a missed view
-  /// count must never break reading a notice.
+  /// Increments the view count. Best-effort: failures are swallowed,
+  /// never flip the sync chip, and are never queued for offline retry.
   Future<void> recordView(String noticeId) async {
     try {
-      final row = await _db.fetchById('notices', noticeId);
+      final row = await _db.fetchById('notices', noticeId, bestEffort: true);
       if (row == null) return;
       final count = (row['view_count'] as num?)?.toInt() ?? 0;
-      await _db.update('notices', noticeId, {'view_count': count + 1});
+      await _db.update('notices', noticeId, {
+        'view_count': count + 1,
+      }, bestEffort: true);
     } on Exception {
       // View counting is best-effort.
     }

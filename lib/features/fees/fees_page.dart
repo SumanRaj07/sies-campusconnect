@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../services/auth_service.dart';
@@ -10,6 +11,7 @@ import '../../services/fee_service.dart';
 import '../../services/report_service.dart';
 import '../../services/student_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Fees & payments.
 ///
@@ -115,7 +117,7 @@ class _FeesPageState extends State<FeesPage> {
       if (_isStudentOrParent) {
         students = students.where((st) => st['id'] == ownStudentId).toList();
       }
-      if (_user.role == AppRole.hod && _user.departmentId != null) {
+      if (_user.role == AppRole.hod) {
         // HOD sees only their own department's fees.
         final deptCourseIds = courses
             .where((c) => c['department_id'] == _user.departmentId)
@@ -150,7 +152,7 @@ class _FeesPageState extends State<FeesPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load fees: $e';
+        _error = 'Could not load fees: ${friendlyError(e)}';
       });
     }
   }
@@ -237,7 +239,7 @@ class _FeesPageState extends State<FeesPage> {
   Future<void> _openStructureForm({Map<String, dynamic>? existing}) async {
     if (!_guardWrite()) return;
     // HOD manages only their own department's courses.
-    final courses = _user.role == AppRole.hod && _user.departmentId != null
+    final courses = _user.role == AppRole.hod
         ? _courses
               .where((c) => c['department_id'] == _user.departmentId)
               .toList()
@@ -343,7 +345,7 @@ class _FeesPageState extends State<FeesPage> {
       _snack('Created $count fee account row(s).');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not generate: $e', isError: true);
+      _snack('Could not generate: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -460,7 +462,7 @@ class _FeesPageState extends State<FeesPage> {
       await _load();
       _showReceipt(payment);
     } on Exception catch (e) {
-      _snack('Could not record payment: $e', isError: true);
+      _snack('Could not record payment: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -542,7 +544,10 @@ class _FeesPageState extends State<FeesPage> {
       );
       if (path != null) _snack('Receipt saved.');
     } on Exception catch (e) {
-      _snack('Could not create the receipt: $e', isError: true);
+      _snack(
+        'Could not create the receipt: ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -568,7 +573,7 @@ class _FeesPageState extends State<FeesPage> {
         isError: !ok,
       );
     } on Exception catch (e) {
-      _snack('Could not send the reminder: $e', isError: true);
+      _snack('Could not send the reminder: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -589,7 +594,7 @@ class _FeesPageState extends State<FeesPage> {
       _snack('Fee structure archived.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not archive: $e', isError: true);
+      _snack('Could not archive: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -618,6 +623,9 @@ class _FeesPageState extends State<FeesPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (lacksDepartment(_user)) {
+      return const AppShell(title: 'Fees & Payments', body: NoDepartmentView());
+    }
     final summary = FeeService.collectionSummary(_feeRows);
     final sections = _isStudentOrParent
         ? ['My fees', 'Payment history']
@@ -894,16 +902,32 @@ class _FeesPageState extends State<FeesPage> {
           ),
           const SizedBox(height: 8),
           DropdownButtonFormField<String>(
-            initialValue: _courseFilter,
-            decoration: const InputDecoration(labelText: 'Course'),
+            initialValue: safeDropdownValue(_courseFilter, [
+              null,
+              ...(_user.role == AppRole.hod
+                      ? _courses.where(
+                          (c) => c['department_id'] == _user.departmentId,
+                        )
+                      : _courses)
+                  .map((c) => c['id'] as String?),
+            ]),
+            decoration: const InputDecoration(
+              labelText: 'Course',
+              hintText: 'Select a course',
+            ),
             items: [
               const DropdownMenuItem<String>(child: Text('All courses')),
-              ..._courses.map(
-                (c) => DropdownMenuItem<String>(
-                  value: c['id'] as String,
-                  child: Text(c['name'] as String),
-                ),
-              ),
+              ...(_user.role == AppRole.hod
+                      ? _courses.where(
+                          (c) => c['department_id'] == _user.departmentId,
+                        )
+                      : _courses)
+                  .map(
+                    (c) => DropdownMenuItem<String>(
+                      value: c['id'] as String,
+                      child: Text(c['name'] as String),
+                    ),
+                  ),
             ],
             onChanged: (v) => setState(() => _courseFilter = v),
           ),
@@ -1201,7 +1225,7 @@ class _FeeStructureDialogState extends State<_FeeStructureDialog> {
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _saveError = 'Could not save: $e';
+        _saveError = 'Could not save: ${friendlyError(e)}';
       });
     }
   }

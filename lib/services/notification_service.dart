@@ -187,11 +187,14 @@ class NotificationService extends ChangeNotifier {
     return all.where((n) => !n.isRead).length;
   }
 
+  /// Marks one notification read. Best-effort: a failure never flips
+  /// the sync chip and is never queued for offline retry; the local
+  /// mirror is flipped instead.
   Future<void> markRead(String notificationId) async {
     try {
       await DatabaseService.instance.update('notifications', notificationId, {
         'is_read': true,
-      });
+      }, bestEffort: true);
     } on Exception {
       // Mirror-only fallback: flip the flag locally.
       final prefs = await SharedPreferences.getInstance();

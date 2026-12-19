@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
@@ -14,6 +15,7 @@ import '../../services/assignment_service.dart';
 import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Assignments page.
 ///
@@ -48,6 +50,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
   Map<String, Map<String, int>> _counts = {};
   List<Map<String, dynamic>> _subjects = [];
   List<Map<String, dynamic>> _divisions = [];
+  List<Map<String, dynamic>> _courses = [];
   String? _myStudentId;
 
   User? get _user => ref.watch(currentUserProvider);
@@ -64,6 +67,38 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
   bool get _isStudent => _user?.role == AppRole.student;
 
   bool get _isParent => _user?.role == AppRole.parent;
+
+  /// Subjects/divisions pickable in the create form: HOD/teacher only
+  /// their own department's.
+  List<Map<String, dynamic>> get _scopedSubjects {
+    final user = _user;
+    if (user == null || !AuthService.isDepartmentScoped(user.role)) {
+      return _subjects;
+    }
+    if (user.departmentId == null) return const [];
+    final deptCourseIds = _courses
+        .where((c) => c['department_id'] == user.departmentId)
+        .map((c) => c['id'])
+        .toSet();
+    return _subjects
+        .where((s) => deptCourseIds.contains(s['course_id']))
+        .toList();
+  }
+
+  List<Map<String, dynamic>> get _scopedDivisions {
+    final user = _user;
+    if (user == null || !AuthService.isDepartmentScoped(user.role)) {
+      return _divisions;
+    }
+    if (user.departmentId == null) return const [];
+    final deptCourseIds = _courses
+        .where((c) => c['department_id'] == user.departmentId)
+        .map((c) => c['id'])
+        .toSet();
+    return _divisions
+        .where((d) => deptCourseIds.contains(d['course_id']))
+        .toList();
+  }
 
   @override
   void initState() {
@@ -144,6 +179,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
         _assignments = assignments;
         _subjects = subjects;
         _divisions = divisions;
+        _courses = courses;
         _subjectNames = {
           for (final s in subjects) s['id'] as String: s['name'] as String,
         };
@@ -170,7 +206,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load assignments: $e';
+        _error = 'Could not load assignments: ${friendlyError(e)}';
       });
     }
   }
@@ -199,7 +235,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
           return _isStudent ? mine != null : true;
         case 'Pending':
           return _isStudent ? mine == null : true;
-        case 'Graded':
+        case 'Marked':
           return mine != null && mine['marks_obtained'] != null;
         default:
           return true;
@@ -249,7 +285,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
       await file.writeAsString(content);
       _snack('Report saved to ${file.path}');
     } on Exception catch (e) {
-      _snack('Could not save the report: $e', isError: true);
+      _snack('Could not save the report: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -263,12 +299,24 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
     final descController = TextEditingController();
     final marksController = TextEditingController(text: '20');
     final formKey = GlobalKey<FormState>();
-    String? subjectId = _subjects.isEmpty
+    final scopedSubjects = _scopedSubjects;
+    final scopedDivisions = _scopedDivisions;
+    String? subjectId = scopedSubjects.isEmpty
         ? null
-        : _subjects.first['id'] as String;
-    String? divisionId = _divisions.isEmpty
+        : scopedSubjects.first['id'] as String;
+    // Default to a division of the subject's course when possible.
+    final subjectCourseId = scopedSubjects.isEmpty
         ? null
-        : _divisions.first['id'] as String;
+        : scopedSubjects.first['course_id'];
+    final matchingDivisions = scopedDivisions
+        .where((d) => d['course_id'] == subjectCourseId)
+        .toList();
+    String? divisionId = matchingDivisions.isNotEmpty
+        ? matchingDivisions.first['id'] as String
+        : (scopedDivisions.isEmpty
+              ? null
+              : scopedDivisions.first['id'] as String);
+    String? formError;
     DateTime dueAt = DateTime.now().add(const Duration(days: 7));
     String? attachmentName;
     String? attachmentPath;
@@ -299,17 +347,20 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                     maxLines: 3,
                   ),
                   const SizedBox(height: 12),
-                  if (_subjects.isEmpty)
+                  if (scopedSubjects.isEmpty)
                     const Text(
-                      'No subjects exist yet — add a subject before creating an assignment.',
+                      'No subjects in your department yet — add a subject before creating an assignment.',
                       style: TextStyle(color: AppTheme.warning),
                     )
                   else
                     DropdownButtonFormField<String>(
                       initialValue: subjectId,
-                      decoration: const InputDecoration(labelText: 'Subject'),
+                      decoration: const InputDecoration(
+                        labelText: 'Subject',
+                        hintText: 'Select a subject',
+                      ),
                       items: [
-                        for (final s in _subjects)
+                        for (final s in scopedSubjects)
                           DropdownMenuItem(
                             value: s['id'] as String,
                             child: Text(s['name'] as String),
@@ -318,17 +369,20 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                       onChanged: (v) => setDialogState(() => subjectId = v),
                     ),
                   const SizedBox(height: 12),
-                  if (_divisions.isEmpty)
+                  if (scopedDivisions.isEmpty)
                     const Text(
-                      'No divisions exist yet — add a division before creating an assignment.',
+                      'No divisions in your department yet — add a division before creating an assignment.',
                       style: TextStyle(color: AppTheme.warning),
                     )
                   else
                     DropdownButtonFormField<String>(
                       initialValue: divisionId,
-                      decoration: const InputDecoration(labelText: 'Division'),
+                      decoration: const InputDecoration(
+                        labelText: 'Division',
+                        hintText: 'Select a division',
+                      ),
                       items: [
-                        for (final d in _divisions)
+                        for (final d in scopedDivisions)
                           DropdownMenuItem(
                             value: d['id'] as String,
                             child: Text(
@@ -352,6 +406,13 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                           : null;
                     },
                   ),
+                  if (formError != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      formError!,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
@@ -361,13 +422,13 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                     ),
                     trailing: TextButton(
                       onPressed: () async {
+                        final first = DateTime.now();
+                        final last = first.add(const Duration(days: 365));
                         final date = await showDatePicker(
                           context: context,
-                          initialDate: dueAt,
-                          firstDate: DateTime.now(),
-                          lastDate: DateTime.now().add(
-                            const Duration(days: 365),
-                          ),
+                          initialDate: clampPickerDate(dueAt, first, last),
+                          firstDate: first,
+                          lastDate: last,
                         );
                         if (date == null) return;
                         if (!context.mounted) return;
@@ -425,9 +486,25 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                   : () async {
                       if (!formKey.currentState!.validate()) return;
                       if (subjectId == null || divisionId == null) {
-                        _snack(
-                          'Choose a subject and a division.',
-                          isError: true,
+                        setDialogState(
+                          () => formError = 'Choose a subject and a division.',
+                        );
+                        return;
+                      }
+                      final subject = _subjects
+                          .where((s) => s['id'] == subjectId)
+                          .firstOrNull;
+                      final division = _divisions
+                          .where((d) => d['id'] == divisionId)
+                          .firstOrNull;
+                      if (subject != null &&
+                          division != null &&
+                          subject['course_id'] != division['course_id']) {
+                        setDialogState(
+                          () => formError =
+                              'The selected subject does not belong to '
+                              'the selected division\'s course. Pick a '
+                              'subject and division from the same course.',
                         );
                         return;
                       }
@@ -448,7 +525,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
                         _snack(
-                          'Could not save the assignment: $e',
+                          'Could not save the assignment: ${friendlyError(e)}',
                           isError: true,
                         );
                       }
@@ -484,7 +561,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
         pending = await _service.pendingStudents(assignment);
       }
     } on Exception catch (e) {
-      _snack('Could not load submissions: $e', isError: true);
+      _snack('Could not load submissions: ${friendlyError(e)}', isError: true);
     }
     if (!mounted) return;
     await showDialog<void>(
@@ -625,7 +702,10 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                   _snack('Assignment deleted.');
                   await _load();
                 } on Exception catch (e) {
-                  _snack('Could not delete: $e', isError: true);
+                  _snack(
+                    'Could not delete: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: const Text(
@@ -743,7 +823,10 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                         if (context.mounted) Navigator.of(context).pop(true);
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
-                        _snack('Could not submit: $e', isError: true);
+                        _snack(
+                          'Could not submit: ${friendlyError(e)}',
+                          isError: true,
+                        );
                       }
                     },
               child: const Text('Submit'),
@@ -844,7 +927,10 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                 );
                 if (context.mounted) Navigator.of(context).pop(true);
               } on Exception catch (e) {
-                _snack('Could not save the grade: $e', isError: true);
+                _snack(
+                  'Could not save the grade: ${friendlyError(e)}',
+                  isError: true,
+                );
               }
             },
             child: const Text('Save grade'),
@@ -860,6 +946,9 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (lacksDepartment(_user)) {
+      return const AppShell(title: 'Assignments', body: NoDepartmentView());
+    }
     if (_isParent) {
       return const AppShell(
         title: 'Assignments',
@@ -876,7 +965,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
       );
     }
     final filters = _isStudent
-        ? const ['All', 'Open', 'Pending', 'Submitted', 'Graded', 'Overdue']
+        ? const ['All', 'Open', 'Pending', 'Submitted', 'Marked', 'Overdue']
         : const ['All', 'Open', 'Overdue'];
     return AppShell(
       title: 'Assignments',

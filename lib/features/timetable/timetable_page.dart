@@ -2,12 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
 import '../../services/auth_service.dart';
 import '../../services/timetable_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Lecture scheduler / timetable.
 ///
@@ -39,6 +41,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
   List<Map<String, dynamic>> _monthEntries = [];
 
   Map<String, dynamic>? _myTeacher;
+  Map<String, dynamic>? _myStudent;
 
   DateTime _selectedDate = DateTime.now();
   DateTime _selectedMonth = DateTime(DateTime.now().year, DateTime.now().month);
@@ -102,6 +105,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
         _users = results[5];
         _classrooms = results[6];
         _myTeacher = myTeacher;
+        _myStudent = myStudent;
         if ((user?.role == AppRole.student || user?.role == AppRole.parent) &&
             myStudent != null) {
           _divisionId = myStudent['division_id'] as String?;
@@ -113,7 +117,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load the timetable. $e';
+        _error = 'Could not load the timetable. ${friendlyError(e)}';
       });
     }
   }
@@ -148,9 +152,15 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
   List<Map<String, dynamic>> get _scopedLectures {
     var rows = _lectures.where((l) => l['status'] != 'cancelled').toList();
     final role = _user?.role;
-    if (role == AppRole.teacher && _myTeacher != null) {
+    if (role == AppRole.teacher) {
+      if (_myTeacher == null) return [];
       rows = rows.where((l) => l['teacher_id'] == _myTeacher!['id']).toList();
-    } else if (role == AppRole.hod && _user?.departmentId != null) {
+    } else if (role == AppRole.student || role == AppRole.parent) {
+      final ownDivision = _myStudent?['division_id'];
+      if (ownDivision == null) return [];
+      rows = rows.where((l) => l['division_id'] == ownDivision).toList();
+    } else if (role == AppRole.hod) {
+      if (_user?.departmentId == null) return [];
       final deptCourseIds = _courses
           .where((c) => c['department_id'] == _user!.departmentId)
           .map((c) => c['id'] as String)
@@ -187,9 +197,24 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
     return rows;
   }
 
+  /// Division picker scope: student/parent own division only, teacher
+  /// only divisions they teach, HOD only their department.
   List<Map<String, dynamic>> get _scopedDivisions {
     final role = _user?.role;
-    if (role == AppRole.hod && _user?.departmentId != null) {
+    if (role == AppRole.student || role == AppRole.parent) {
+      final own = _myStudent?['division_id'];
+      return _divisions.where((d) => d['id'] == own).toList();
+    }
+    if (role == AppRole.teacher) {
+      if (_myTeacher == null) return [];
+      final ids = _lectures
+          .where((l) => l['teacher_id'] == _myTeacher!['id'])
+          .map((l) => l['division_id'])
+          .toSet();
+      return _divisions.where((d) => ids.contains(d['id'])).toList();
+    }
+    if (role == AppRole.hod) {
+      if (_user?.departmentId == null) return [];
       final deptCourseIds = _courses
           .where((c) => c['department_id'] == _user!.departmentId)
           .map((c) => c['id'] as String)
@@ -199,6 +224,27 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
           .toList();
     }
     return _divisions;
+  }
+
+  /// Subjects/teachers pickable in the lecture form (HOD: own dept).
+  List<Map<String, dynamic>> get _scopedSubjects {
+    if (_user?.role != AppRole.hod) return _subjects;
+    if (_user?.departmentId == null) return [];
+    final deptCourseIds = _courses
+        .where((c) => c['department_id'] == _user!.departmentId)
+        .map((c) => c['id'])
+        .toSet();
+    return _subjects
+        .where((s) => deptCourseIds.contains(s['course_id']))
+        .toList();
+  }
+
+  List<Map<String, dynamic>> get _scopedTeachers {
+    if (_user?.role != AppRole.hod) return _teachers;
+    if (_user?.departmentId == null) return [];
+    return _teachers
+        .where((t) => t['department_id'] == _user!.departmentId)
+        .toList();
   }
 
   String _userName(String? userId) {
@@ -317,6 +363,17 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
         existing?['session_type'] as String? ?? SessionType.lecture;
     final formKey = GlobalKey<FormState>();
     final classroomController = TextEditingController(text: classroomName);
+    String? formError;
+    // Stale values (e.g. a subject outside the HOD's department) must
+    // not be passed as initialValue when they are not in the items.
+    if (!_scopedSubjects.any((s) => s['id'] == subjectId)) subjectId = null;
+    if (!_scopedTeachers.any((t) => t['id'] == teacherId)) teacherId = null;
+    if (!_scopedDivisions.any((d) => d['id'] == divisionId)) {
+      divisionId = null;
+    }
+    if (!SessionType.all.contains(sessionType)) {
+      sessionType = SessionType.lecture;
+    }
 
     final saved = await showDialog<bool>(
       context: context,
@@ -332,7 +389,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
                   DropdownButtonFormField<String>(
                     initialValue: subjectId,
                     decoration: const InputDecoration(labelText: 'Subject'),
-                    items: _subjects
+                    items: _scopedSubjects
                         .map(
                           (s) => DropdownMenuItem(
                             value: s['id'] as String,
@@ -347,7 +404,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
                   DropdownButtonFormField<String>(
                     initialValue: teacherId,
                     decoration: const InputDecoration(labelText: 'Teacher'),
-                    items: _teachers
+                    items: _scopedTeachers
                         .map(
                           (t) => DropdownMenuItem(
                             value: t['id'] as String,
@@ -388,7 +445,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
                     initialValue: dayOfWeek,
                     decoration: const InputDecoration(labelText: 'Day'),
                     items: [
-                      for (var d = 1; d <= 6; d++)
+                      for (var d = 1; d <= 7; d++)
                         DropdownMenuItem(
                           value: d,
                           child: Text(TimetableService.weekdayName(d)),
@@ -415,6 +472,13 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
                       () => sessionType = v ?? SessionType.lecture,
                     ),
                   ),
+                  if (formError != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      formError!,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   Row(
                     children: [
@@ -460,9 +524,26 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
             ),
             ElevatedButton(
               onPressed: () {
-                if (formKey.currentState?.validate() ?? false) {
-                  Navigator.of(context).pop(true);
+                if (!(formKey.currentState?.validate() ?? false)) return;
+                // Subject and division must belong to the same course.
+                final subject = _subjects
+                    .where((s) => s['id'] == subjectId)
+                    .firstOrNull;
+                final division = _divisions
+                    .where((d) => d['id'] == divisionId)
+                    .firstOrNull;
+                if (subject != null &&
+                    division != null &&
+                    subject['course_id'] != division['course_id']) {
+                  setDialogState(
+                    () => formError =
+                        'The selected subject does not belong to the '
+                        'selected division\'s course. Pick a subject '
+                        'from the same course as the division.',
+                  );
+                  return;
                 }
+                Navigator.of(context).pop(true);
               },
               child: const Text('Save'),
             ),
@@ -513,7 +594,10 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
     } on StateError catch (e) {
       _showConflict(e.message);
     } on Exception catch (e) {
-      _showMessage('Could not save the lecture. $e', isError: true);
+      _showMessage(
+        'Could not save the lecture. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -537,7 +621,10 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
       _showMessage('Lecture cancelled.');
       await _load();
     } on Exception catch (e) {
-      _showMessage('Could not cancel the lecture. $e', isError: true);
+      _showMessage(
+        'Could not cancel the lecture. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -582,6 +669,9 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
           ),
         ),
       );
+    }
+    if (lacksDepartment(user)) {
+      return const AppShell(title: 'Timetable', body: NoDepartmentView());
     }
     return AppShell(
       title: 'Timetable',
@@ -662,13 +752,23 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
             children: [
               Expanded(
                 child: DropdownButtonFormField<String>(
-                  initialValue: _divisionId,
-                  decoration: const InputDecoration(labelText: 'Division'),
+                  initialValue: safeDropdownValue(_divisionId, [
+                    if (_user?.role != AppRole.student &&
+                        _user?.role != AppRole.parent)
+                      null,
+                    ..._scopedDivisions.map((d) => d['id'] as String?),
+                  ]),
+                  decoration: const InputDecoration(
+                    labelText: 'Division',
+                    hintText: 'Select a division',
+                  ),
                   items: [
-                    const DropdownMenuItem(
-                      value: null,
-                      child: Text('All divisions'),
-                    ),
+                    if (_user?.role != AppRole.student &&
+                        _user?.role != AppRole.parent)
+                      const DropdownMenuItem(
+                        value: null,
+                        child: Text('All divisions'),
+                      ),
                     ..._scopedDivisions.map(
                       (d) => DropdownMenuItem(
                         value: d['id'] as String,
@@ -688,14 +788,20 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
                 const SizedBox(width: 12),
                 Expanded(
                   child: DropdownButtonFormField<String>(
-                    initialValue: _teacherFilterId,
-                    decoration: const InputDecoration(labelText: 'Teacher'),
+                    initialValue: safeDropdownValue(_teacherFilterId, [
+                      null,
+                      ..._scopedTeachers.map((t) => t['id'] as String?),
+                    ]),
+                    decoration: const InputDecoration(
+                      labelText: 'Teacher',
+                      hintText: 'Select a teacher',
+                    ),
                     items: [
                       const DropdownMenuItem(
                         value: null,
                         child: Text('All teachers'),
                       ),
-                      ..._teachers.map(
+                      ..._scopedTeachers.map(
                         (t) => DropdownMenuItem(
                           value: t['id'] as String,
                           child: Text(_teacherName(t['id'] as String)),
@@ -729,11 +835,15 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
             subtitle: Text('${lectures.length} lectures'),
             trailing: OutlinedButton(
               onPressed: () async {
+                final first = DateTime.now().subtract(
+                  const Duration(days: 180),
+                );
+                final last = DateTime.now().add(const Duration(days: 180));
                 final picked = await showDatePicker(
                   context: context,
-                  initialDate: _selectedDate,
-                  firstDate: DateTime.now().subtract(const Duration(days: 180)),
-                  lastDate: DateTime.now().add(const Duration(days: 180)),
+                  initialDate: clampPickerDate(_selectedDate, first, last),
+                  firstDate: first,
+                  lastDate: last,
                 );
                 if (picked != null) {
                   setState(() => _selectedDate = picked);
@@ -760,7 +870,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
     final lectures = _scopedLectures;
     return ListView(
       children: [
-        for (var day = 1; day <= 6; day++) ...[
+        for (var day = 1; day <= 7; day++) ...[
           Text(
             TimetableService.weekdayName(day),
             style: Theme.of(context).textTheme.titleMedium,

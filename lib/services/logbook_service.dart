@@ -217,11 +217,19 @@ class LogbookService {
       throw StateError('Only a pending entry can be verified.');
     }
     if (verifiedBy.role == AppRole.hod) {
+      // Fail closed: no department on the HOD account means no scope.
+      final deptId = verifiedBy.departmentId;
+      if (deptId == null) {
+        throw StateError(
+          'Your account is not assigned to a department. '
+          'Contact the administrator.',
+        );
+      }
       final teacher = await _db.fetchById(
         'teachers',
         entry['teacher_id'] as String,
       );
-      if (teacher?['department_id'] != verifiedBy.departmentId) {
+      if (teacher?['department_id'] != deptId) {
         throw StateError(
           'HODs can only verify logbooks of their own department.',
         );

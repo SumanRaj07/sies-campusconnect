@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
 import '../../services/auth_service.dart';
 import '../../services/syllabus_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Syllabus tracker.
 ///
@@ -113,7 +115,7 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load the syllabus. $e';
+        _error = 'Could not load the syllabus. ${friendlyError(e)}';
       });
     }
   }
@@ -184,7 +186,10 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
         ];
       });
     } on Exception catch (e) {
-      _showMessage('Could not load subject detail. $e', isError: true);
+      _showMessage(
+        'Could not load subject detail. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -416,9 +421,12 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
       await _loadSubjectDetail(subjectId);
       await _loadCompletion();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not add the unit. $e', isError: true);
+      _showMessage(
+        'Could not add the unit. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -500,9 +508,12 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
       await _loadSubjectDetail(subjectId);
       await _loadCompletion();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not add the topic. $e', isError: true);
+      _showMessage(
+        'Could not add the topic. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -527,7 +538,10 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
       await _loadSubjectDetail(subjectId);
       await _loadCompletion();
     } on Exception catch (e) {
-      _showMessage('Could not delete the unit. $e', isError: true);
+      _showMessage(
+        'Could not delete the unit. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -552,7 +566,10 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
       await _loadSubjectDetail(subjectId);
       await _loadCompletion();
     } on Exception catch (e) {
-      _showMessage('Could not delete the topic. $e', isError: true);
+      _showMessage(
+        'Could not delete the topic. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -602,9 +619,12 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
       await _loadSubjectDetail(subjectId);
       await _loadCompletion();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not update progress. $e', isError: true);
+      _showMessage(
+        'Could not update progress. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -631,11 +651,15 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
     final divisions = _divisions
         .where((d) => d['course_id'] == subject?['course_id'])
         .toList();
+    final subjectDeptId = _courses
+        .where((c) => c['id'] == subject?['course_id'])
+        .firstOrNull?['department_id'];
     final assignableTeachers = user.role == AppRole.hod
         ? _teachers
               .where((t) => t['department_id'] == user.departmentId)
               .toList()
-        : _teachers;
+        : _teachers.where((t) => t['department_id'] == subjectDeptId).toList();
+    String? formError;
     final formKey = GlobalKey<FormState>();
     final ok = await showDialog<bool>(
       context: context,
@@ -656,7 +680,10 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
                 else
                   DropdownButtonFormField<String>(
                     initialValue: teacherId,
-                    decoration: const InputDecoration(labelText: 'Teacher'),
+                    decoration: const InputDecoration(
+                      labelText: 'Teacher',
+                      hintText: 'Select a teacher',
+                    ),
                     items: assignableTeachers
                         .map(
                           (t) => DropdownMenuItem(
@@ -679,7 +706,10 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
                 else
                   DropdownButtonFormField<String>(
                     initialValue: divisionId,
-                    decoration: const InputDecoration(labelText: 'Division'),
+                    decoration: const InputDecoration(
+                      labelText: 'Division',
+                      hintText: 'Select a division',
+                    ),
                     items: divisions
                         .map(
                           (d) => DropdownMenuItem(
@@ -691,6 +721,13 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
                     onChanged: (v) => setDialogState(() => divisionId = v),
                     validator: (v) => v == null ? 'Select a division.' : null,
                   ),
+                if (formError != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    formError!,
+                    style: const TextStyle(color: AppTheme.error),
+                  ),
+                ],
               ],
             ),
           ),
@@ -703,9 +740,36 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
               onPressed: assignableTeachers.isEmpty || divisions.isEmpty
                   ? null
                   : () {
-                      if (formKey.currentState?.validate() ?? false) {
-                        Navigator.of(context).pop(true);
+                      if (!(formKey.currentState?.validate() ?? false)) {
+                        return;
                       }
+                      final teacher = _teachers
+                          .where((t) => t['id'] == teacherId)
+                          .firstOrNull;
+                      final division = _divisions
+                          .where((d) => d['id'] == divisionId)
+                          .firstOrNull;
+                      if (division != null &&
+                          subject != null &&
+                          division['course_id'] != subject['course_id']) {
+                        setDialogState(
+                          () => formError =
+                              'The selected division does not belong '
+                              'to this subject\'s course.',
+                        );
+                        return;
+                      }
+                      if (teacher != null &&
+                          subjectDeptId != null &&
+                          teacher['department_id'] != subjectDeptId) {
+                        setDialogState(
+                          () => formError =
+                              'The selected teacher is not in this '
+                              'subject\'s department.',
+                        );
+                        return;
+                      }
+                      Navigator.of(context).pop(true);
                     },
               child: const Text('Assign'),
             ),
@@ -725,9 +789,12 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
       _showMessage('Subject assigned.');
       await _loadSubjectDetail(subjectId);
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not assign the subject. $e', isError: true);
+      _showMessage(
+        'Could not assign the subject. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -742,6 +809,12 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
       return AppShell(
         title: 'Syllabus Tracker',
         body: const Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (lacksDepartment(user)) {
+      return const AppShell(
+        title: 'Syllabus Tracker',
+        body: NoDepartmentView(),
       );
     }
     if (!AuthService.canAccess(user.role, AppModule.syllabus)) {
@@ -866,8 +939,14 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
               ],
               Expanded(
                 child: DropdownButtonFormField<int>(
-                  initialValue: _semesterNumber,
-                  decoration: const InputDecoration(labelText: 'Semester'),
+                  initialValue: safeDropdownValue(_semesterNumber, [
+                    null,
+                    for (var n = 1; n <= 6; n++) n,
+                  ]),
+                  decoration: const InputDecoration(
+                    labelText: 'Semester',
+                    hintText: 'Select a semester',
+                  ),
                   items: [
                     const DropdownMenuItem(
                       value: null,

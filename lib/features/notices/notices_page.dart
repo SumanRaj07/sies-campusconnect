@@ -2,12 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
 import '../../services/auth_service.dart';
 import '../../services/notice_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Notice board.
 ///
@@ -86,7 +88,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load notices. $e';
+        _error = 'Could not load notices. ${friendlyError(e)}';
       });
     }
   }
@@ -103,7 +105,10 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
         _targetsByNotice = targets;
       });
     } on Exception catch (e) {
-      _showMessage('Could not load notices. $e', isError: true);
+      _showMessage(
+        'Could not load notices. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -128,13 +133,16 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
     return role != null && AuthService.canWrite(role, AppModule.notices);
   }
 
-  /// Only the author, principal or administrator may edit, delete or
-  /// pin a notice.
+  /// Only a staff author, the principal or the administrator may edit,
+  /// delete or pin a notice. A notice left over from a student/parent
+  /// account is never editable by that account.
   bool _canManageNotice(Map<String, dynamic> notice) {
     final user = _user;
     if (user == null) return false;
-    if (AuthService.canManage(user.role)) return true;
-    return notice['author_user_id'] == user.id;
+    return AuthService.canManageOwnContent(
+      user,
+      notice['author_user_id'] as String?,
+    );
   }
 
   List<Map<String, dynamic>> get _filteredNotices {
@@ -333,7 +341,10 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
       _showMessage('Notice deleted.');
       await _loadNotices();
     } on Exception catch (e) {
-      _showMessage('Could not delete the notice. $e', isError: true);
+      _showMessage(
+        'Could not delete the notice. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -348,7 +359,10 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
       );
       await _loadNotices();
     } on Exception catch (e) {
-      _showMessage('Could not update the pin. $e', isError: true);
+      _showMessage(
+        'Could not update the pin. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -364,6 +378,22 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
     );
     String category = existing?['category'] as String? ?? 'general';
     if (category == 'fees') category = 'fee';
+    if (!NoticeCategory.all.contains(category)) category = 'general';
+    // HOD/teacher target only their own department's courses/divisions.
+    final scopedDepartments = AuthService.isDepartmentScoped(user.role)
+        ? _departments.where((d) => d['id'] == user.departmentId).toList()
+        : _departments;
+    final scopedCourses = AuthService.isDepartmentScoped(user.role)
+        ? _courses
+              .where((c) => c['department_id'] == user.departmentId)
+              .toList()
+        : _courses;
+    final scopedCourseIds = scopedCourses.map((c) => c['id']).toSet();
+    final scopedDivisions = AuthService.isDepartmentScoped(user.role)
+        ? _divisions
+              .where((d) => scopedCourseIds.contains(d['course_id']))
+              .toList()
+        : _divisions;
     bool isPinned = existing?['is_pinned'] == true;
     DateTime? expiresAt;
     final expiresRaw = existing?['expires_at'] as String?;
@@ -459,15 +489,18 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                         ),
                         OutlinedButton(
                           onPressed: () async {
+                            final first = DateTime.now();
+                            final last = first.add(const Duration(days: 365));
                             final picked = await showDatePicker(
                               context: context,
-                              initialDate:
-                                  expiresAt ??
-                                  DateTime.now().add(const Duration(days: 30)),
-                              firstDate: DateTime.now(),
-                              lastDate: DateTime.now().add(
-                                const Duration(days: 365),
+                              initialDate: clampPickerDate(
+                                expiresAt ??
+                                    first.add(const Duration(days: 30)),
+                                first,
+                                last,
                               ),
+                              firstDate: first,
+                              lastDate: last,
                             );
                             if (picked != null) {
                               setDialogState(() => expiresAt = picked);
@@ -532,7 +565,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                       'Departments',
                       style: Theme.of(context).textTheme.titleSmall,
                     ),
-                    for (final dept in _departments)
+                    for (final dept in scopedDepartments)
                       CheckboxListTile(
                         contentPadding: EdgeInsets.zero,
                         title: Text(dept['name'] as String),
@@ -546,7 +579,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                       'Courses',
                       style: Theme.of(context).textTheme.titleSmall,
                     ),
-                    for (final course in _courses)
+                    for (final course in scopedCourses)
                       CheckboxListTile(
                         contentPadding: EdgeInsets.zero,
                         title: Text(course['name'] as String),
@@ -560,7 +593,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                       'Divisions',
                       style: Theme.of(context).textTheme.titleSmall,
                     ),
-                    for (final division in _divisions)
+                    for (final division in scopedDivisions)
                       CheckboxListTile(
                         contentPadding: EdgeInsets.zero,
                         title: Text(_divisionLabel(division['id'] as String)),
@@ -630,9 +663,12 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
       }
       await _loadNotices();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not save the notice. $e', isError: true);
+      _showMessage(
+        'Could not save the notice. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -711,9 +747,13 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                         ),
                         const SizedBox(height: 12),
                         DropdownButtonFormField<String>(
-                          initialValue: _categoryFilter,
+                          initialValue: safeDropdownValue(_categoryFilter, [
+                            null,
+                            ...NoticeCategory.all,
+                          ]),
                           decoration: const InputDecoration(
                             labelText: 'Category',
+                            hintText: 'Select a category',
                           ),
                           items: [
                             const DropdownMenuItem(

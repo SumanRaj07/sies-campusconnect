@@ -16,15 +16,25 @@ final authServiceProvider = Provider<AuthService>((ref) {
   return AuthService.instance;
 });
 
-/// The currently signed-in user, or null. Rebuilds on login/logout.
-final currentUserProvider = Provider(
-  (ref) => ref.watch(authServiceProvider).currentUser,
-);
+/// The currently signed-in user, or null. Rebuilds on login/logout:
+/// AuthService is a ChangeNotifier, so listen and invalidate instead
+/// of caching the first user for the whole session.
+final currentUserProvider = Provider((ref) {
+  final auth = ref.watch(authServiceProvider);
+  void listener() => ref.invalidateSelf();
+  auth.addListener(listener);
+  ref.onDispose(() => auth.removeListener(listener));
+  return auth.currentUser;
+});
 
 /// True while a login/logout is in progress.
-final authBusyProvider = Provider(
-  (ref) => ref.watch(authServiceProvider).isBusy,
-);
+final authBusyProvider = Provider((ref) {
+  final auth = ref.watch(authServiceProvider);
+  void listener() => ref.invalidateSelf();
+  auth.addListener(listener);
+  ref.onDispose(() => auth.removeListener(listener));
+  return auth.isBusy;
+});
 
 /// The singleton [DatabaseService].
 final databaseServiceProvider = Provider<DatabaseService>((ref) {
@@ -33,9 +43,13 @@ final databaseServiceProvider = Provider<DatabaseService>((ref) {
 
 /// Current sync state: synced / pending / offline.
 /// Emits on every change; use [syncStatusStreamProvider] for a live feed.
-final syncStatusProvider = Provider(
-  (ref) => ref.watch(databaseServiceProvider).syncStatus,
-);
+final syncStatusProvider = Provider((ref) {
+  final db = ref.watch(databaseServiceProvider);
+  void listener() => ref.invalidateSelf();
+  db.addListener(listener);
+  ref.onDispose(() => db.removeListener(listener));
+  return db.syncStatus;
+});
 
 /// Live stream of sync-state changes.
 final syncStatusStreamProvider = StreamProvider(

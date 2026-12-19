@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../services/auth_service.dart';
@@ -10,6 +11,7 @@ import '../../services/database_service.dart';
 import '../../services/report_service.dart';
 import '../../services/student_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Student records.
 ///
@@ -99,7 +101,7 @@ class _StudentsPageState extends State<StudentsPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load students: $e';
+        _error = 'Could not load students: ${friendlyError(e)}';
       });
     }
   }
@@ -204,7 +206,7 @@ class _StudentsPageState extends State<StudentsPage> {
       );
       if (path != null) _snack('Exported ${_filtered.length} student(s).');
     } on Exception catch (e) {
-      _snack('Could not export: $e', isError: true);
+      _snack('Could not export: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -218,7 +220,7 @@ class _StudentsPageState extends State<StudentsPage> {
         withData: true,
       );
     } on Exception catch (e) {
-      _snack('Could not open the CSV file: $e', isError: true);
+      _snack('Could not open the CSV file: ${friendlyError(e)}', isError: true);
       return;
     }
     if (result == null || result.files.single.bytes == null) return;
@@ -287,7 +289,7 @@ class _StudentsPageState extends State<StudentsPage> {
   Future<void> _openForm({Map<String, dynamic>? existing}) async {
     if (!_guardWrite()) return;
     // HOD manages only their own department's courses.
-    final courses = _user.role == AppRole.hod && _user.departmentId != null
+    final courses = _user.role == AppRole.hod
         ? _courses
               .where((c) => c['department_id'] == _user.departmentId)
               .toList()
@@ -323,7 +325,7 @@ class _StudentsPageState extends State<StudentsPage> {
       _snack('Student archived.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not archive: $e', isError: true);
+      _snack('Could not archive: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -337,7 +339,7 @@ class _StudentsPageState extends State<StudentsPage> {
       _snack('Student restored.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not restore: $e', isError: true);
+      _snack('Could not restore: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -398,13 +400,13 @@ class _StudentsPageState extends State<StudentsPage> {
       _snack('Student transferred.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not transfer: $e', isError: true);
+      _snack('Could not transfer: ${friendlyError(e)}', isError: true);
     }
   }
 
   Future<void> _promote() async {
     if (!_guardWrite()) return;
-    final courses = _user.role == AppRole.hod && _user.departmentId != null
+    final courses = _user.role == AppRole.hod
         ? _courses
               .where((c) => c['department_id'] == _user.departmentId)
               .toList()
@@ -487,7 +489,7 @@ class _StudentsPageState extends State<StudentsPage> {
       _snack('Promoted $count student(s).');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not promote: $e', isError: true);
+      _snack('Could not promote: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -515,20 +517,26 @@ class _StudentsPageState extends State<StudentsPage> {
               ),
               _detail('Semester', '${row['semester_number']}'),
               _detail('Status', row['admission_status'] as String? ?? '—'),
-              _detail('Date of birth', row['date_of_birth'] as String? ?? '—'),
-              _detail('Gender', row['gender'] as String? ?? '—'),
-              _detail('Phone', row['phone'] as String? ?? '—'),
-              _detail('Address', row['address'] as String? ?? '—'),
-              _detail('Guardian', row['guardian_name'] as String? ?? '—'),
-              _detail(
-                'Guardian phone',
-                row['guardian_phone'] as String? ?? '—',
-              ),
-              _detail(
-                'Emergency contact',
-                '${row['emergency_contact_name'] ?? '—'}'
-                    ' (${row['emergency_contact_phone'] ?? '—'})',
-              ),
+              // Personal/contact details are not shown to teachers.
+              if (_user.role != AppRole.teacher) ...[
+                _detail(
+                  'Date of birth',
+                  row['date_of_birth'] as String? ?? '—',
+                ),
+                _detail('Gender', row['gender'] as String? ?? '—'),
+                _detail('Phone', row['phone'] as String? ?? '—'),
+                _detail('Address', row['address'] as String? ?? '—'),
+                _detail('Guardian', row['guardian_name'] as String? ?? '—'),
+                _detail(
+                  'Guardian phone',
+                  row['guardian_phone'] as String? ?? '—',
+                ),
+                _detail(
+                  'Emergency contact',
+                  '${row['emergency_contact_name'] ?? '—'}'
+                      ' (${row['emergency_contact_phone'] ?? '—'})',
+                ),
+              ],
               _detail(
                 'Admission date',
                 row['admission_date'] as String? ?? '—',
@@ -553,19 +561,28 @@ class _StudentsPageState extends State<StudentsPage> {
               },
               child: const Text('Edit'),
             ),
-          ElevatedButton(
-            onPressed: () async {
-              Navigator.of(context).pop();
-              await _downloadIdCard(row);
-            },
-            child: const Text('ID card PDF'),
-          ),
+          if (_canEdit)
+            ElevatedButton(
+              onPressed: () async {
+                Navigator.of(context).pop();
+                await _downloadIdCard(row);
+              },
+              child: const Text('ID card PDF'),
+            ),
         ],
       ),
     );
   }
 
   Future<void> _downloadIdCard(Map<String, dynamic> row) async {
+    // ID cards: principal, administrator or HOD only.
+    if (!_canEdit) {
+      _snack(
+        'Only the Principal, Administrator or HOD can generate ID cards.',
+        isError: true,
+      );
+      return;
+    }
     try {
       final bytes = await ReportService.buildIdCardPdf(
         fullName: row['full_name'] as String,
@@ -586,7 +603,10 @@ class _StudentsPageState extends State<StudentsPage> {
       );
       if (path != null) _snack('ID card saved.');
     } on Exception catch (e) {
-      _snack('Could not create the ID card: $e', isError: true);
+      _snack(
+        'Could not create the ID card: ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -614,7 +634,20 @@ class _StudentsPageState extends State<StudentsPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (lacksDepartment(_user)) {
+      return const AppShell(title: 'Students', body: NoDepartmentView());
+    }
     final rows = _filtered;
+    // Filter pickers are department-scoped for HOD/teacher.
+    final scopedCourses = AuthService.isDepartmentScoped(_user.role)
+        ? _courses
+              .where((c) => c['department_id'] == _user.departmentId)
+              .toList()
+        : _courses;
+    final scopedCourseIds = scopedCourses.map((c) => c['id']).toSet();
+    final scopedDivisions = _divisions
+        .where((d) => scopedCourseIds.contains(d['course_id']))
+        .toList();
     return AppShell(
       title: 'Students',
       floatingActionButton: _canEdit
@@ -671,7 +704,7 @@ class _StudentsPageState extends State<StudentsPage> {
                           _filterDropdown<String>(
                             hint: 'All courses',
                             value: _courseFilter,
-                            items: _courses.map(
+                            items: scopedCourses.map(
                               (c) => DropdownMenuItem<String>(
                                 value: c['id'] as String,
                                 child: Text(c['name'] as String),
@@ -686,7 +719,7 @@ class _StudentsPageState extends State<StudentsPage> {
                           _filterDropdown<String>(
                             hint: 'All divisions',
                             value: _divisionFilter,
-                            items: _divisions
+                            items: scopedDivisions
                                 .where(
                                   (d) =>
                                       _courseFilter == null ||
@@ -744,13 +777,14 @@ class _StudentsPageState extends State<StudentsPage> {
                             label: const Text('Promote'),
                           ),
                         ],
-                        TextButton(
-                          onPressed: () =>
-                              setState(() => _showArchived = !_showArchived),
-                          child: Text(
-                            _showArchived ? 'Hide archived' : 'Show archived',
+                        if (_canEdit)
+                          TextButton(
+                            onPressed: () =>
+                                setState(() => _showArchived = !_showArchived),
+                            child: Text(
+                              _showArchived ? 'Hide archived' : 'Show archived',
+                            ),
                           ),
-                        ),
                       ],
                     ),
                     const SizedBox(height: 8),
@@ -810,7 +844,7 @@ class _StudentsPageState extends State<StudentsPage> {
         border: Border.all(color: AppTheme.border),
       ),
       child: DropdownButton<T>(
-        value: value,
+        value: safeDropdownValue(value, [null, ...items.map((i) => i.value)]),
         hint: Text(hint),
         underline: const SizedBox.shrink(),
         items: [
@@ -1054,13 +1088,21 @@ class _StudentFormDialogState extends State<_StudentFormDialog> {
     return null;
   }
 
-  /// Shows the Supabase-mode credential guidance (if any) from a newly
-  /// created row, so the administrator sees the manual Auth step.
-  void _showGuidance(Map<String, dynamic> created) {
+  /// Partial save: profile created but sign-in account missing —
+  /// surface it clearly with a retry for the sign-in setup only.
+  Future<void> _showGuidance(Map<String, dynamic> created) async {
     final guidance = created['credential_guidance'] as String?;
     if (guidance == null || !mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(guidance)));
+    await showPartialSaveDialog(
+      context,
+      guidance: guidance,
+      onRetry: () => AuthService.instance.createLoginCredentials(
+        email: _email.text,
+        password: _password.text,
+        role: AppRole.student,
+        profileId: created['user_id'] as String? ?? '',
+      ),
+    );
   }
 
   Future<void> _save() async {
@@ -1108,7 +1150,7 @@ class _StudentFormDialogState extends State<_StudentFormDialog> {
               : _admissionDate.text,
           password: _password.text.isEmpty ? null : _password.text,
         );
-        _showGuidance(created);
+        await _showGuidance(created);
       } else {
         await service.updateStudent(
           actor: _user,
@@ -1140,7 +1182,7 @@ class _StudentFormDialogState extends State<_StudentFormDialog> {
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _saveError = 'Could not save: $e';
+        _saveError = 'Could not save: ${friendlyError(e)}';
       });
     }
   }

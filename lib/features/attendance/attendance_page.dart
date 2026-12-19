@@ -5,12 +5,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
 import '../../services/attendance_service.dart';
 import '../../services/auth_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Attendance module.
 ///
@@ -136,7 +138,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load attendance data. $e';
+        _error = 'Could not load attendance data. ${friendlyError(e)}';
       });
     }
   }
@@ -289,7 +291,10 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
         _lowStudents = low;
       });
     } on Exception catch (e) {
-      _showMessage('Could not load overview. $e', isError: true);
+      _showMessage(
+        'Could not load overview. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -353,14 +358,17 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
       if (!mounted) return;
       setState(() => _sessions = sessions);
     } on Exception catch (e) {
-      _showMessage('Could not load history. $e', isError: true);
+      _showMessage(
+        'Could not load history. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
   Future<void> _loadCorrections() async {
     try {
       final role = _user?.role;
-      final rows = await _service.corrections(
+      var rows = await _service.corrections(
         requestedBy:
             (role == AppRole.student ||
                 role == AppRole.parent ||
@@ -368,10 +376,41 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
             ? _user?.id
             : null,
       );
+      if (role == AppRole.hod) {
+        // HOD reviews only their own department's corrections.
+        if (_user?.departmentId == null) {
+          rows = [];
+        } else {
+          final db = ref.read(databaseServiceProvider);
+          final records = await db.fetchAll('attendance_records');
+          final recordStudent = {
+            for (final r in records)
+              r['id'] as String: r['student_id'] as String?,
+          };
+          final deptCourseIds = _courses
+              .where((c) => c['department_id'] == _user!.departmentId)
+              .map((c) => c['id'])
+              .toSet();
+          final deptStudentIds = _students
+              .where((st) => deptCourseIds.contains(st['course_id']))
+              .map((st) => st['id'])
+              .toSet();
+          rows = rows
+              .where(
+                (c) => deptStudentIds.contains(
+                  recordStudent[c['attendance_record_id']],
+                ),
+              )
+              .toList();
+        }
+      }
       if (!mounted) return;
       setState(() => _corrections = rows);
     } on Exception catch (e) {
-      _showMessage('Could not load corrections. $e', isError: true);
+      _showMessage(
+        'Could not load corrections. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -401,7 +440,10 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
         _myRecords = records;
       });
     } on Exception catch (e) {
-      _showMessage('Could not load your attendance. $e', isError: true);
+      _showMessage(
+        'Could not load your attendance. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -484,9 +526,12 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
       _showMessage('Attendance submitted and locked.');
       await _load();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not submit attendance. $e', isError: true);
+      _showMessage(
+        'Could not submit attendance. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -535,7 +580,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
       await file.writeAsString(csv);
       _showMessage('CSV saved to ${file.path}');
     } on Exception catch (e) {
-      _showMessage('Could not export CSV. $e', isError: true);
+      _showMessage('Could not export CSV. ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -626,9 +671,12 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
       await _loadMine();
       await _loadCorrections();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not submit the request. $e', isError: true);
+      _showMessage(
+        'Could not submit the request. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -663,9 +711,12 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
       _showMessage(approve ? 'Correction approved.' : 'Correction rejected.');
       await _loadCorrections();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not review the correction. $e', isError: true);
+      _showMessage(
+        'Could not review the correction. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -755,18 +806,23 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
       await _loadHistory();
       await _loadMine();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not correct the entry. $e', isError: true);
+      _showMessage(
+        'Could not correct the entry. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
   Future<void> _pickDate() async {
+    final first = DateTime.now().subtract(const Duration(days: 90));
+    final last = DateTime.now().add(const Duration(days: 7));
     final picked = await showDatePicker(
       context: context,
-      initialDate: _date,
-      firstDate: DateTime.now().subtract(const Duration(days: 90)),
-      lastDate: DateTime.now().add(const Duration(days: 7)),
+      initialDate: clampPickerDate(_date, first, last),
+      firstDate: first,
+      lastDate: last,
     );
     if (picked == null) return;
     setState(() {
@@ -791,6 +847,9 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
     }
     if (!AuthService.canAccess(user.role, AppModule.attendance)) {
       return AppShell(title: 'Attendance', body: _deniedCard());
+    }
+    if (lacksDepartment(user)) {
+      return const AppShell(title: 'Attendance', body: NoDepartmentView());
     }
     return AppShell(
       title: 'Attendance',
@@ -880,20 +939,69 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
     final departments = (role == AppRole.hod || role == AppRole.teacher)
         ? _departments.where((d) => d['id'] == _user?.departmentId).toList()
         : _departments;
-    final courses = _courses
-        .where((c) => _deptId == null || c['department_id'] == _deptId)
+    // Fail-closed scoping: HOD sees only their department, a teacher
+    // only the courses/divisions/subjects of their own lectures.
+    final deptId = AuthService.isDepartmentScoped(role ?? AppRole.student)
+        ? _user?.departmentId
+        : _deptId;
+    final myLectures = role == AppRole.teacher && _myTeacher != null
+        ? _lectures.where((l) => l['teacher_id'] == _myTeacher!['id']).toList()
+        : null;
+    final myDivisionIds = myLectures?.map((l) => l['division_id']).toSet();
+    final mySubjectIds = myLectures?.map((l) => l['subject_id']).toSet();
+    var courses = _courses
+        .where((c) => deptId == null || c['department_id'] == deptId)
         .toList();
-    final divisions = _divisions
+    if (role == AppRole.teacher) {
+      final myCourseIds = _divisions
+          .where((d) => myDivisionIds?.contains(d['id']) ?? false)
+          .map((d) => d['course_id'])
+          .toSet();
+      courses = courses.where((c) => myCourseIds.contains(c['id'])).toList();
+    }
+    var divisions = _divisions
         .where((d) => _courseId == null || d['course_id'] == _courseId)
+        .where(
+          (d) =>
+              deptId == null ||
+              _courses
+                      .where((c) => c['id'] == d['course_id'])
+                      .firstOrNull?['department_id'] ==
+                  deptId,
+        )
         .toList();
-    final subjects = _subjects
+    if (role == AppRole.teacher) {
+      divisions = divisions
+          .where((d) => myDivisionIds?.contains(d['id']) ?? false)
+          .toList();
+    }
+    var subjects = _subjects
         .where(
           (s) =>
               (_courseId == null || s['course_id'] == _courseId) &&
               (_semesterNumber == null ||
                   s['semester_number'] == _semesterNumber),
         )
+        .where(
+          (s) =>
+              deptId == null ||
+              _courses
+                      .where((c) => c['id'] == s['course_id'])
+                      .firstOrNull?['department_id'] ==
+                  deptId,
+        )
         .toList();
+    if (role == AppRole.teacher) {
+      subjects = subjects
+          .where((s) => mySubjectIds?.contains(s['id']) ?? false)
+          .toList();
+    }
+    // Dedupe semester numbers (one row per academic year would repeat
+    // values and break the dropdown).
+    final semesterNumbers = <int>{
+      for (final sem in _semesters)
+        if (sem['number'] is int) sem['number'] as int,
+    }.toList()..sort();
     final lectures = _scopedLectures;
     final students = _markStudents;
     final selectedLecture = lectures
@@ -916,6 +1024,13 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
               'Mark attendance',
               style: Theme.of(context).textTheme.titleLarge,
             ),
+            const SizedBox(height: 4),
+            const Text(
+              'Pick the date first, then work down: department, course, '
+              'semester, division, subject and lecture. Only lectures '
+              'scheduled on the chosen date are listed.',
+              style: TextStyle(color: AppTheme.textSecondary),
+            ),
             const SizedBox(height: 12),
             ListTile(
               contentPadding: EdgeInsets.zero,
@@ -930,7 +1045,10 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
               initialValue: departments.any((d) => d['id'] == _deptId)
                   ? _deptId
                   : null,
-              decoration: const InputDecoration(labelText: 'Department'),
+              decoration: const InputDecoration(
+                labelText: 'Department',
+                hintText: 'Select your department',
+              ),
               items: departments
                   .map(
                     (d) => DropdownMenuItem(
@@ -958,7 +1076,10 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
               initialValue: courses.any((c) => c['id'] == _courseId)
                   ? _courseId
                   : null,
-              decoration: const InputDecoration(labelText: 'Course'),
+              decoration: const InputDecoration(
+                labelText: 'Course',
+                hintText: 'Select a course',
+              ),
               items: courses
                   .map(
                     (c) => DropdownMenuItem(
@@ -979,17 +1100,15 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
               _dropdownHint('No courses found for the selected department.'),
             const SizedBox(height: 12),
             DropdownButtonFormField<int>(
-              initialValue:
-                  _semesters.any((sem) => sem['number'] == _semesterNumber)
-                  ? _semesterNumber
-                  : null,
-              decoration: const InputDecoration(labelText: 'Semester'),
-              items: _semesters
+              initialValue: safeDropdownValue(_semesterNumber, semesterNumbers),
+              decoration: const InputDecoration(
+                labelText: 'Semester',
+                hintText: 'Select a semester',
+              ),
+              items: semesterNumbers
                   .map(
-                    (s) => DropdownMenuItem(
-                      value: s['number'] as int,
-                      child: Text(s['label'] as String),
-                    ),
+                    (n) =>
+                        DropdownMenuItem(value: n, child: Text('Semester $n')),
                   )
                   .toList(),
               onChanged: (v) => setState(() {
@@ -999,13 +1118,16 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                 _marks = {};
               }),
             ),
-            if (_semesters.isEmpty) _dropdownHint('No semesters found.'),
+            if (semesterNumbers.isEmpty) _dropdownHint('No semesters found.'),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
               initialValue: divisions.any((d) => d['id'] == _divisionId)
                   ? _divisionId
                   : null,
-              decoration: const InputDecoration(labelText: 'Division'),
+              decoration: const InputDecoration(
+                labelText: 'Division',
+                hintText: 'Select a division',
+              ),
               items: divisions
                   .map(
                     (d) => DropdownMenuItem(
@@ -1027,7 +1149,10 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
               initialValue: subjects.any((sub) => sub['id'] == _subjectId)
                   ? _subjectId
                   : null,
-              decoration: const InputDecoration(labelText: 'Subject'),
+              decoration: const InputDecoration(
+                labelText: 'Subject',
+                hintText: 'Select a subject',
+              ),
               items: subjects
                   .map(
                     (s) => DropdownMenuItem(
@@ -1053,6 +1178,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                   : null,
               decoration: const InputDecoration(
                 labelText: 'Lecture (on the selected date)',
+                hintText: 'Select a lecture for this date',
               ),
               items: lectures
                   .map(
@@ -1075,12 +1201,13 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
             ),
             if (lectures.isEmpty)
               _dropdownHint(
-                _divisionId != null
-                    ? 'No lecture is scheduled for this division on the '
-                          'selected date.'
-                    : 'No lectures are scheduled on the selected date '
-                          'for your scope. Select a division or change '
-                          'the date.',
+                'No lectures scheduled for '
+                '${DateFormat('EEEE').format(_date)} in your scope'
+                '${_divisionId != null ? ' for the selected division' : ''}'
+                '${_subjectId != null ? ' and subject' : ''}. '
+                'Lectures only appear on their scheduled weekday — '
+                'change the date or clear the division/subject '
+                'selection.',
               ),
           ],
         ),
@@ -1185,16 +1312,31 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
   }
 
   List<Widget> _overviewView() {
-    final divisions = _divisions
+    final role = _user?.role;
+    final deptId = role != null && AuthService.isDepartmentScoped(role)
+        ? _user?.departmentId
+        : _deptId;
+    var divisions = _divisions
         .where(
           (d) =>
-              _deptId == null ||
+              deptId == null ||
               _courses
                       .where((c) => c['id'] == d['course_id'])
                       .firstOrNull?['department_id'] ==
-                  _deptId,
+                  deptId,
         )
         .toList();
+    if (role == AppRole.teacher) {
+      final myDivisionIds = _myTeacher == null
+          ? const <dynamic>{}
+          : _lectures
+                .where((l) => l['teacher_id'] == _myTeacher!['id'])
+                .map((l) => l['division_id'])
+                .toSet();
+      divisions = divisions
+          .where((d) => myDivisionIds.contains(d['id']))
+          .toList();
+    }
     final students = _divisionId == null
         ? <Map<String, dynamic>>[]
         : _students.where((s) => s['division_id'] == _divisionId).toList();
@@ -1370,7 +1512,10 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
     try {
       records = await _service.recordsForSession(session['id'] as String);
     } on Exception catch (e) {
-      _showMessage('Could not load session records. $e', isError: true);
+      _showMessage(
+        'Could not load session records. ${friendlyError(e)}',
+        isError: true,
+      );
       return;
     }
     if (!mounted) return;
@@ -1492,7 +1637,9 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
               'Reason: ${correction['reason'] ?? ''}',
               style: const TextStyle(color: AppTheme.textSecondary),
             ),
-            if (canReview && correction['status'] == 'pending') ...[
+            if (canReview &&
+                correction['status'] == 'pending' &&
+                correction['requested_by'] != _user?.id) ...[
               const SizedBox(height: 8),
               Row(
                 children: [

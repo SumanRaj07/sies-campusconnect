@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../services/teacher_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Faculty directory.
 ///
@@ -31,6 +33,7 @@ class _TeachersPageState extends State<TeachersPage> {
   List<Map<String, dynamic>> _teachers = [];
   List<Map<String, dynamic>> _departments = [];
   List<Map<String, dynamic>> _subjects = [];
+  List<Map<String, dynamic>> _courses = [];
   List<Map<String, dynamic>> _divisions = [];
   List<Map<String, dynamic>> _assignments = [];
   List<Map<String, dynamic>> _schedules = [];
@@ -69,6 +72,7 @@ class _TeachersPageState extends State<TeachersPage> {
       );
       final departments = await db.fetchAll('departments');
       final subjects = await db.fetchAll('subjects');
+      final courses = await db.fetchAll('courses');
       final divisions = await db.fetchAll('divisions');
       final assignments = await db.fetchAll('teacher_assignments');
       final schedules = await db.fetchAll('lecture_schedules');
@@ -80,6 +84,7 @@ class _TeachersPageState extends State<TeachersPage> {
         _teachers = teachers;
         _departments = departments;
         _subjects = subjects;
+        _courses = courses;
         _divisions = divisions;
         _assignments = assignments;
         _schedules = schedules;
@@ -92,7 +97,7 @@ class _TeachersPageState extends State<TeachersPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load faculty: $e';
+        _error = 'Could not load faculty: ${friendlyError(e)}';
       });
     }
   }
@@ -173,7 +178,7 @@ class _TeachersPageState extends State<TeachersPage> {
   Future<void> _openForm({Map<String, dynamic>? existing}) async {
     if (!_guardWrite()) return;
     // HOD manages only their own department.
-    final departments = _user.role == AppRole.hod && _user.departmentId != null
+    final departments = _user.role == AppRole.hod
         ? _departments.where((d) => d['id'] == _user.departmentId).toList()
         : _departments;
     final saved = await showDialog<bool>(
@@ -209,7 +214,7 @@ class _TeachersPageState extends State<TeachersPage> {
       _snack('Faculty member archived.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not archive: $e', isError: true);
+      _snack('Could not archive: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -223,7 +228,7 @@ class _TeachersPageState extends State<TeachersPage> {
       _snack('Faculty member restored.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not restore: $e', isError: true);
+      _snack('Could not restore: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -242,22 +247,34 @@ class _TeachersPageState extends State<TeachersPage> {
     final yearId = currentYear.isEmpty
         ? _academicYears.first['id'] as String
         : currentYear.first['id'] as String;
+    // Only subjects/divisions of the teacher's own department.
+    final deptCourseIds = _courses
+        .where((c) => c['department_id'] == teacher['department_id'])
+        .map((c) => c['id'])
+        .toSet();
+    final scopedSubjects = _subjects
+        .where((s) => deptCourseIds.contains(s['course_id']))
+        .toList();
+    final scopedDivisions = _divisions
+        .where((d) => deptCourseIds.contains(d['course_id']))
+        .toList();
     final picked = await showDialog<(String, String)>(
       context: context,
       builder: (context) {
         String? subjectId;
         String? divisionId;
+        String? formError;
         return StatefulBuilder(
           builder: (context, setDialogState) => AlertDialog(
             title: Text('Assign subject — ${teacher['full_name']}'),
             content: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (_subjects.isEmpty)
+                if (scopedSubjects.isEmpty)
                   const Align(
                     alignment: Alignment.centerLeft,
                     child: Text(
-                      'No subjects available — add subjects first.',
+                      'No subjects in this teacher\'s department — add subjects first.',
                       style: TextStyle(color: AppTheme.error),
                     ),
                   )
@@ -265,7 +282,7 @@ class _TeachersPageState extends State<TeachersPage> {
                   DropdownButtonFormField<String>(
                     initialValue: subjectId,
                     hint: const Text('Subject'),
-                    items: _subjects
+                    items: scopedSubjects
                         .map(
                           (s) => DropdownMenuItem<String>(
                             value: s['id'] as String,
@@ -276,11 +293,11 @@ class _TeachersPageState extends State<TeachersPage> {
                     onChanged: (v) => setDialogState(() => subjectId = v),
                   ),
                 const SizedBox(height: 12),
-                if (_divisions.isEmpty)
+                if (scopedDivisions.isEmpty)
                   const Align(
                     alignment: Alignment.centerLeft,
                     child: Text(
-                      'No divisions available — add divisions first.',
+                      'No divisions in this teacher\'s department — add divisions first.',
                       style: TextStyle(color: AppTheme.error),
                     ),
                   )
@@ -288,7 +305,7 @@ class _TeachersPageState extends State<TeachersPage> {
                   DropdownButtonFormField<String>(
                     initialValue: divisionId,
                     hint: const Text('Division'),
-                    items: _divisions
+                    items: scopedDivisions
                         .map(
                           (d) => DropdownMenuItem<String>(
                             value: d['id'] as String,
@@ -298,6 +315,13 @@ class _TeachersPageState extends State<TeachersPage> {
                         .toList(),
                     onChanged: (v) => setDialogState(() => divisionId = v),
                   ),
+                if (formError != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    formError!,
+                    style: const TextStyle(color: AppTheme.error),
+                  ),
+                ],
               ],
             ),
             actions: [
@@ -308,8 +332,27 @@ class _TeachersPageState extends State<TeachersPage> {
               ElevatedButton(
                 onPressed: subjectId == null || divisionId == null
                     ? null
-                    : () =>
-                          Navigator.of(context).pop((subjectId!, divisionId!)),
+                    : () {
+                        final subject = _subjects
+                            .where((s) => s['id'] == subjectId)
+                            .firstOrNull;
+                        final division = _divisions
+                            .where((d) => d['id'] == divisionId)
+                            .firstOrNull;
+                        if (subject != null &&
+                            division != null &&
+                            subject['course_id'] != division['course_id']) {
+                          setDialogState(
+                            () => formError =
+                                'The selected subject does not belong '
+                                'to the selected division\'s course. '
+                                'Pick a subject and division from the '
+                                'same course.',
+                          );
+                          return;
+                        }
+                        Navigator.of(context).pop((subjectId!, divisionId!));
+                      },
                 child: const Text('Assign'),
               ),
             ],
@@ -329,7 +372,7 @@ class _TeachersPageState extends State<TeachersPage> {
       _snack('Subject assigned.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not assign: $e', isError: true);
+      _snack('Could not assign: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -348,7 +391,7 @@ class _TeachersPageState extends State<TeachersPage> {
       _snack('Assignment removed.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not remove: $e', isError: true);
+      _snack('Could not remove: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -525,7 +568,13 @@ class _TeachersPageState extends State<TeachersPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (lacksDepartment(_user)) {
+      return const AppShell(title: 'Faculty', body: NoDepartmentView());
+    }
     final rows = _filtered;
+    final scopedDepartments = _user.role == AppRole.hod
+        ? _departments.where((d) => d['id'] == _user.departmentId).toList()
+        : _departments;
     return AppShell(
       title: 'Faculty',
       floatingActionButton: _canEdit
@@ -587,14 +636,19 @@ class _TeachersPageState extends State<TeachersPage> {
                             border: Border.all(color: AppTheme.border),
                           ),
                           child: DropdownButton<String>(
-                            value: _departmentFilter,
+                            value: safeDropdownValue(_departmentFilter, [
+                              null,
+                              ...scopedDepartments.map(
+                                (d) => d['id'] as String?,
+                              ),
+                            ]),
                             hint: const Text('All departments'),
                             underline: const SizedBox.shrink(),
                             items: [
                               const DropdownMenuItem<String>(
                                 child: Text('All departments'),
                               ),
-                              ..._departments.map(
+                              ...scopedDepartments.map(
                                 (d) => DropdownMenuItem<String>(
                                   value: d['id'] as String,
                                   child: Text(d['name'] as String),
@@ -857,13 +911,21 @@ class _TeacherFormDialogState extends State<_TeacherFormDialog> {
     return null;
   }
 
-  /// Shows the Supabase-mode credential guidance (if any) from a newly
-  /// created row, so the administrator sees the manual Auth step.
-  void _showGuidance(Map<String, dynamic> created) {
+  /// Partial save: profile created but sign-in account missing —
+  /// surface it clearly with a retry for the sign-in setup only.
+  Future<void> _showGuidance(Map<String, dynamic> created) async {
     final guidance = created['credential_guidance'] as String?;
     if (guidance == null || !mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(guidance)));
+    await showPartialSaveDialog(
+      context,
+      guidance: guidance,
+      onRetry: () => AuthService.instance.createLoginCredentials(
+        email: _email.text,
+        password: _password.text,
+        role: AppRole.teacher,
+        profileId: created['user_id'] as String? ?? '',
+      ),
+    );
   }
 
   Future<void> _save() async {
@@ -900,7 +962,7 @@ class _TeacherFormDialogState extends State<_TeacherFormDialog> {
           joiningDate: _joiningDate.text.isEmpty ? null : _joiningDate.text,
           password: _password.text.isEmpty ? null : _password.text,
         );
-        _showGuidance(created);
+        await _showGuidance(created);
       } else {
         await service.updateTeacher(
           actor: _user,
@@ -925,7 +987,7 @@ class _TeacherFormDialogState extends State<_TeacherFormDialog> {
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _saveError = 'Could not save: $e';
+        _saveError = 'Could not save: ${friendlyError(e)}';
       });
     }
   }

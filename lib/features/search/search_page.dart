@@ -1,13 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
+import '../../services/notice_service.dart';
 import '../../services/student_service.dart';
 import '../../services/teacher_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Global search across students, faculty, departments, subjects,
 /// courses, notices, examinations, notes and events.
@@ -237,8 +240,22 @@ class _SearchPageState extends State<SearchPage> {
         );
       }
 
+      // Notices are audience-filtered, exactly like the notice board.
+      Student? ownStudent;
+      if (role == AppRole.student) {
+        final rows = await db.fetchAll(
+          'students',
+          equals: {'user_id': _user.id},
+        );
+        if (rows.isNotEmpty) ownStudent = Student.fromJson(rows.first);
+      } else if (role == AppRole.parent) {
+        ownStudent = await AuthService.instance.childOfParent(_user.id);
+      }
       final notices = AuthService.canAccess(role, AppModule.notices)
-          ? await db.fetchAll('notices')
+          ? await NoticeService.instance.noticesForUser(
+              _user,
+              student: ownStudent,
+            )
           : <Map<String, dynamic>>[];
       for (final n in notices) {
         results.add(
@@ -297,8 +314,17 @@ class _SearchPageState extends State<SearchPage> {
         };
         for (final n in notes) {
           final courseId = subjectCourse[n['subject_id']];
-          if (deptId != null && courseDept[courseId] != deptId) continue;
-          if (role == AppRole.student && courseId != ownCourseId) continue;
+          if (deptId != null &&
+              n['subject_id'] != null &&
+              courseDept[courseId] != deptId) {
+            continue;
+          }
+          // Own course's notes plus general (no-subject) notes.
+          if (role == AppRole.student &&
+              n['subject_id'] != null &&
+              courseId != ownCourseId) {
+            continue;
+          }
           results.add(
             _SearchResult(
               type: 'note',
@@ -317,6 +343,11 @@ class _SearchPageState extends State<SearchPage> {
           ? await db.fetchAll('events')
           : <Map<String, dynamic>>[];
       for (final e in events) {
+        // Draft (unpublished) events are only for event managers.
+        if (e['is_published'] != true &&
+            !AuthService.canWrite(role, AppModule.events)) {
+          continue;
+        }
         results.add(
           _SearchResult(
             type: 'event',
@@ -342,7 +373,7 @@ class _SearchPageState extends State<SearchPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load search index: $e';
+        _error = 'Could not load search index: ${friendlyError(e)}';
       });
     }
   }
@@ -402,6 +433,9 @@ class _SearchPageState extends State<SearchPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (lacksDepartment(_user)) {
+      return const AppShell(title: 'Search', body: NoDepartmentView());
+    }
     final rows = _filtered;
     final counts = <String, int>{};
     for (final r in _allResults) {

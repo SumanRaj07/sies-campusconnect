@@ -2,12 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
 import '../../services/auth_service.dart';
 import '../../services/notes_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Notes sharing.
 ///
@@ -28,7 +30,9 @@ class _NotesPageState extends ConsumerState<NotesPage> {
 
   List<Map<String, dynamic>> _materials = [];
   List<Map<String, dynamic>> _subjects = [];
+  List<Map<String, dynamic>> _courses = [];
   List<Map<String, dynamic>> _users = [];
+  Student? _myStudent;
 
   String? _subjectId;
   int? _semesterNumber;
@@ -50,23 +54,37 @@ class _NotesPageState extends ConsumerState<NotesPage> {
     });
     try {
       final db = ref.read(databaseServiceProvider);
+      final user = AuthService.instance.currentUser;
+      Student? myStudent;
+      if (user != null && user.role == AppRole.student) {
+        final rows = await db.fetchAll(
+          'students',
+          equals: {'user_id': user.id},
+        );
+        if (rows.isNotEmpty) myStudent = Student.fromJson(rows.first);
+      } else if (user != null && user.role == AppRole.parent) {
+        myStudent = await AuthService.instance.childOfParent(user.id);
+      }
       final results = await Future.wait([
         db.fetchAll('study_materials', orderBy: 'created_at', ascending: false),
         db.fetchAll('subjects', orderBy: 'code'),
+        db.fetchAll('courses'),
         db.fetchAll('users'),
       ]);
       if (!mounted) return;
       setState(() {
         _materials = results[0];
         _subjects = results[1];
-        _users = results[2];
+        _courses = results[2];
+        _users = results[3];
+        _myStudent = myStudent;
         _loading = false;
       });
     } on Exception catch (e) {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load notes. $e';
+        _error = 'Could not load notes. ${friendlyError(e)}';
       });
     }
   }
@@ -97,18 +115,55 @@ class _NotesPageState extends ConsumerState<NotesPage> {
     return role != null && AuthService.canWrite(role, AppModule.notes);
   }
 
-  /// Delete: the uploader, or principal/administrator. (HODs and
-  /// teachers delete their own uploads; NotesService rejects an HOD
-  /// deleting someone else's note, so no such button is shown.)
+  /// Delete: a staff uploader, or principal/administrator. (HODs and
+  /// teachers delete their own uploads; a note left over from a
+  /// student/parent account is never deletable by that account.)
   bool _canDelete(Map<String, dynamic> material) {
     final user = _user;
     if (user == null) return false;
-    return material['uploaded_by'] == user.id ||
-        AuthService.canManage(user.role);
+    return AuthService.canManageOwnContent(
+      user,
+      material['uploaded_by'] as String?,
+    );
+  }
+
+  /// Subjects this user may pick/see: HOD/teacher only their
+  /// department's subjects, student/parent only their own course's.
+  List<Map<String, dynamic>> get _scopedSubjects {
+    final user = _user;
+    if (user == null) return const [];
+    if (AuthService.canManage(user.role)) return _subjects;
+    if (user.role == AppRole.hod || user.role == AppRole.teacher) {
+      if (user.departmentId == null) return const [];
+      final deptCourseIds = _courses
+          .where((c) => c['department_id'] == user.departmentId)
+          .map((c) => c['id'])
+          .toSet();
+      return _subjects
+          .where((s) => deptCourseIds.contains(s['course_id']))
+          .toList();
+    }
+    // Student / parent: own course only.
+    final courseId = _myStudent?.courseId;
+    if (courseId == null) return const [];
+    return _subjects.where((s) => s['course_id'] == courseId).toList();
   }
 
   List<Map<String, dynamic>> get _filteredMaterials {
     var rows = _materials;
+    final user = _user;
+    if (user != null &&
+        (user.role == AppRole.student || user.role == AppRole.parent)) {
+      // Own course's subject notes plus general (no-subject) notes.
+      final ownSubjectIds = _scopedSubjects.map((s) => s['id']).toSet();
+      rows = rows
+          .where(
+            (m) =>
+                m['subject_id'] == null ||
+                ownSubjectIds.contains(m['subject_id']),
+          )
+          .toList();
+    }
     if (_subjectId != null) {
       rows = rows.where((m) => m['subject_id'] == _subjectId).toList();
     }
@@ -213,7 +268,7 @@ class _NotesPageState extends ConsumerState<NotesPage> {
                         value: null,
                         child: Text('General (no subject)'),
                       ),
-                      ..._subjects.map(
+                      ..._scopedSubjects.map(
                         (s) => DropdownMenuItem(
                           value: s['id'] as String,
                           child: Text(_subjectLabel(s['id'] as String)),
@@ -222,7 +277,7 @@ class _NotesPageState extends ConsumerState<NotesPage> {
                     ],
                     onChanged: (v) => setDialogState(() => subjectId = v),
                   ),
-                  if (_subjects.isEmpty)
+                  if (_scopedSubjects.isEmpty)
                     const Padding(
                       padding: EdgeInsets.only(top: 8),
                       child: Text(
@@ -269,9 +324,12 @@ class _NotesPageState extends ConsumerState<NotesPage> {
       _showMessage('Note uploaded.');
       await _load();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not upload the note. $e', isError: true);
+      _showMessage(
+        'Could not upload the note. ${friendlyError(e)}',
+        isError: true,
+      );
     } finally {
       if (mounted) setState(() => _uploading = false);
     }
@@ -300,9 +358,12 @@ class _NotesPageState extends ConsumerState<NotesPage> {
         );
       }
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not download the note. $e', isError: true);
+      _showMessage(
+        'Could not download the note. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -331,9 +392,12 @@ class _NotesPageState extends ConsumerState<NotesPage> {
       _showMessage('Note deleted.');
       await _load();
     } on StateError catch (e) {
-      _showMessage(e.message, isError: true);
+      _showMessage(friendlyError(e), isError: true);
     } on Exception catch (e) {
-      _showMessage('Could not delete the note. $e', isError: true);
+      _showMessage(
+        'Could not delete the note. ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 
@@ -367,6 +431,9 @@ class _NotesPageState extends ConsumerState<NotesPage> {
           ),
         ),
       );
+    }
+    if (lacksDepartment(user)) {
+      return const AppShell(title: 'Notes', body: NoDepartmentView());
     }
     return AppShell(
       title: 'Notes',
@@ -424,16 +491,22 @@ class _NotesPageState extends ConsumerState<NotesPage> {
                           children: [
                             Expanded(
                               child: DropdownButtonFormField<String>(
-                                initialValue: _subjectId,
+                                initialValue: safeDropdownValue(_subjectId, [
+                                  null,
+                                  ..._scopedSubjects.map(
+                                    (s) => s['id'] as String?,
+                                  ),
+                                ]),
                                 decoration: const InputDecoration(
                                   labelText: 'Subject',
+                                  hintText: 'Select a subject',
                                 ),
                                 items: [
                                   const DropdownMenuItem(
                                     value: null,
                                     child: Text('All subjects'),
                                   ),
-                                  ..._subjects.map(
+                                  ..._scopedSubjects.map(
                                     (s) => DropdownMenuItem(
                                       value: s['id'] as String,
                                       child: Text(
@@ -449,9 +522,13 @@ class _NotesPageState extends ConsumerState<NotesPage> {
                             const SizedBox(width: 12),
                             Expanded(
                               child: DropdownButtonFormField<int>(
-                                initialValue: _semesterNumber,
+                                initialValue: safeDropdownValue(
+                                  _semesterNumber,
+                                  [null, 1, 2, 3, 4, 5, 6],
+                                ),
                                 decoration: const InputDecoration(
                                   labelText: 'Semester',
+                                  hintText: 'Select a semester',
                                 ),
                                 items: [
                                   const DropdownMenuItem(
@@ -470,7 +547,7 @@ class _NotesPageState extends ConsumerState<NotesPage> {
                             ),
                           ],
                         ),
-                        if (_subjects.isEmpty)
+                        if (_scopedSubjects.isEmpty)
                           const Padding(
                             padding: EdgeInsets.only(top: 8),
                             child: Text(

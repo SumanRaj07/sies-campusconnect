@@ -77,7 +77,12 @@ class LeaveService {
       if (child == null) return [];
       return rows.where((l) => l['applicant_user_id'] == child.userId).toList();
     }
-    if (user.role == AppRole.hod && user.departmentId != null) {
+    if (user.role == AppRole.hod) {
+      // Fail closed: an HOD with no department sees only their own
+      // applications, never the whole college.
+      if (user.departmentId == null) {
+        return rows.where((l) => l['applicant_user_id'] == user.id).toList();
+      }
       final deptId = user.departmentId!;
       final teachers = await _db.fetchAll(
         'teachers',
@@ -109,7 +114,12 @@ class LeaveService {
   /// HOD stage; Principal: requests at Principal stage).
   Future<List<Map<String, dynamic>>> pendingReviewsFor(User user) async {
     final visible = await leavesFor(user);
-    final pending = visible.where((l) => l['status'] == 'pending').toList();
+    // Nobody reviews their own application (HOD included).
+    final pending = visible
+        .where(
+          (l) => l['status'] == 'pending' && l['applicant_user_id'] != user.id,
+        )
+        .toList();
     if (user.role == AppRole.principal) {
       return pending.where((l) => l['review_stage'] == 'principal').toList();
     }
@@ -201,7 +211,24 @@ class LeaveService {
     if (leave['status'] != 'pending') {
       throw StateError('This application has already been decided.');
     }
+    if (leave['applicant_user_id'] == reviewer.id) {
+      throw StateError(
+        'You cannot review your own leave application. '
+        'It must be decided by someone else.',
+      );
+    }
     final stage = leave['review_stage'] as String? ?? 'hod';
+    if (stage == 'principal' && reviewer.role != AppRole.principal) {
+      throw StateError(
+        "This application is awaiting the Principal's decision.",
+      );
+    }
+    if (stage == 'hod' &&
+        reviewer.role != AppRole.hod &&
+        reviewer.role != AppRole.principal &&
+        reviewer.role != AppRole.administrator) {
+      throw StateError('Only the HOD can review this application.');
+    }
     final start = DateTime.parse(leave['start_date'] as String);
     final end = DateTime.parse(leave['end_date'] as String);
     final days = leaveDays(start, end);
@@ -250,6 +277,9 @@ class LeaveService {
   }) async {
     if (leave['status'] != 'pending') {
       throw StateError('Only a pending application can be cancelled.');
+    }
+    if (leave['applicant_user_id'] != cancelledBy.id) {
+      throw StateError('Only the applicant can cancel this application.');
     }
     await _db.delete('leave_applications', leave['id'] as String);
     final auditId = await _audit.logChange(

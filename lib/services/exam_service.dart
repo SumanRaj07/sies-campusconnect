@@ -275,19 +275,43 @@ class ExamService {
     );
   }
 
-  Future<List<Map<String, dynamic>>> questionsForExam(String examId) {
+  /// Columns a student may receive for an exam question. Deliberately
+  /// excludes `correct_answer` — it must never reach a student's device
+  /// before (or during) an attempt.
+  static const String studentQuestionColumns =
+      'id,examination_id,question_bank_id,question_text,question_type,'
+      'options,marks,sort_order,created_at';
+
+  /// Questions of one examination.
+  ///
+  /// By default `correct_answer` is NOT requested, so this is safe for
+  /// the student attempt flow. Staff-only flows that genuinely need
+  /// the answer key (scoring a submission, descriptive evaluation)
+  /// pass [includeCorrectAnswer].
+  Future<List<Map<String, dynamic>>> questionsForExam(
+    String examId, {
+    bool includeCorrectAnswer = false,
+  }) {
     return _db.fetchAll(
       'examination_questions',
       equals: {'examination_id': examId},
       orderBy: 'sort_order',
+      columns: includeCorrectAnswer ? null : studentQuestionColumns,
     );
   }
 
-  Future<List<Map<String, dynamic>>> questionsForBank(String bankId) {
+  /// Questions of one question bank. Banks are a staff-only tool, so
+  /// the answer key is included by default (importing a bank into an
+  /// exam needs it); pass [includeCorrectAnswer] false to exclude it.
+  Future<List<Map<String, dynamic>>> questionsForBank(
+    String bankId, {
+    bool includeCorrectAnswer = true,
+  }) {
     return _db.fetchAll(
       'examination_questions',
       equals: {'question_bank_id': bankId},
       orderBy: 'sort_order',
+      columns: includeCorrectAnswer ? null : studentQuestionColumns,
     );
   }
 
@@ -581,7 +605,10 @@ class ExamService {
     if (existing != null) {
       throw StateError('This exam has already been submitted.');
     }
-    final questions = await questionsForExam(exam['id'] as String);
+    final questions = await questionsForExam(
+      exam['id'] as String,
+      includeCorrectAnswer: true,
+    );
     final autoMarks = autoEvaluate(questions, answers);
     final submission = await _db.insert('examination_submissions', {
       'examination_id': exam['id'] as String,
@@ -635,7 +662,10 @@ class ExamService {
     required Map<String, dynamic> exam,
     required Map<String, double> marksByQuestionId,
   }) async {
-    final questions = await questionsForExam(exam['id'] as String);
+    final questions = await questionsForExam(
+      exam['id'] as String,
+      includeCorrectAnswer: true,
+    );
     var descriptiveTotal = 0.0;
     for (final q in questions) {
       final type = q['question_type'] as String?;

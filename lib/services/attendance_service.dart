@@ -2,6 +2,7 @@ import 'package:csv/csv.dart';
 
 import '../models/models.dart';
 import 'audit_service.dart';
+import 'auth_service.dart';
 import 'database_service.dart';
 import 'notification_service.dart';
 
@@ -413,19 +414,69 @@ class AttendanceService {
     return row;
   }
 
+  /// Correction requests, newest first.
+  ///
+  /// Pass [viewer] to scope the list: principal/administrator see all,
+  /// an HOD only their own department (empty when the HOD account has
+  /// no department — fail closed), everyone else only requests they
+  /// made themselves.
   Future<List<Map<String, dynamic>>> corrections({
     String? status,
     String? requestedBy,
-  }) {
+    User? viewer,
+  }) async {
     final equals = <String, dynamic>{};
     if (status != null) equals['status'] = status;
     if (requestedBy != null) equals['requested_by'] = requestedBy;
-    return _db.fetchAll(
+    final rows = await _db.fetchAll(
       'attendance_corrections',
       equals: equals.isEmpty ? null : equals,
       orderBy: 'created_at',
       ascending: false,
     );
+    if (viewer == null || AuthService.canManage(viewer.role)) return rows;
+    if (viewer.role == AppRole.hod) {
+      final deptId = viewer.departmentId;
+      if (deptId == null) return [];
+      final scoped = <Map<String, dynamic>>[];
+      for (final row in rows) {
+        if (await _correctionDepartmentId(row) == deptId) scoped.add(row);
+      }
+      return scoped;
+    }
+    return rows.where((r) => r['requested_by'] == viewer.id).toList();
+  }
+
+  /// Department a correction belongs to, via record -> session ->
+  /// lecture -> subject -> course. Null when any link is missing.
+  Future<String?> _correctionDepartmentId(
+    Map<String, dynamic> correction,
+  ) async {
+    final record = await _db.fetchById(
+      'attendance_records',
+      correction['attendance_record_id'] as String,
+    );
+    if (record == null) return null;
+    final session = await _db.fetchById(
+      'attendance_sessions',
+      record['session_id'] as String,
+    );
+    if (session == null) return null;
+    final lecture = await _db.fetchById(
+      'lecture_schedules',
+      session['lecture_schedule_id'] as String,
+    );
+    if (lecture == null) return null;
+    final subject = await _db.fetchById(
+      'subjects',
+      lecture['subject_id'] as String,
+    );
+    if (subject == null) return null;
+    final course = await _db.fetchById(
+      'courses',
+      subject['course_id'] as String,
+    );
+    return course?['department_id'] as String?;
   }
 
   /// Approves or rejects a pending correction. Approving updates the
@@ -445,6 +496,22 @@ class AttendanceService {
     }
     if (correction['status'] != 'pending') {
       throw StateError('This correction request has already been reviewed.');
+    }
+    // Only the Principal/Administrator, or the HOD of the correction's
+    // own department, may review. Fail closed when the HOD account
+    // has no department.
+    if (!AuthService.canManage(reviewedBy.role)) {
+      if (reviewedBy.role != AppRole.hod) {
+        throw StateError(
+          'Only the HOD or Principal can review correction requests.',
+        );
+      }
+      final deptId = AuthService.requireDepartmentId(reviewedBy);
+      if (await _correctionDepartmentId(correction) != deptId) {
+        throw StateError(
+          'HODs can only review corrections from their own department.',
+        );
+      }
     }
     final recordId = correction['attendance_record_id'] as String;
     final record = await _db.fetchById('attendance_records', recordId);

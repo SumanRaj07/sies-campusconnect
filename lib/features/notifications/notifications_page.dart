@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../services/auth_service.dart';
@@ -32,8 +33,8 @@ class _NotificationsPageState extends State<NotificationsPage> {
 
   User get _user => AuthService.instance.currentUser!;
 
-  /// Broadcasting to all users is Principal/Administrator only. HOD,
-  /// teacher, student and parent only view and mark-read their own
+  /// Broadcasting is Principal/Administrator only. HOD, teacher,
+  /// student and parent only view and mark-read their own
   /// notifications.
   bool get _canBroadcast => AuthService.canManage(_user.role);
 
@@ -72,7 +73,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load notifications: $e';
+        _error = 'Could not load notifications: ${friendlyError(e)}';
       });
     }
   }
@@ -108,7 +109,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
       await NotificationService.instance.markRead(notification.id);
       await _load();
     } on Exception catch (e) {
-      _snack('Could not mark as read: $e', isError: true);
+      _snack('Could not mark as read: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -118,7 +119,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
       _snack('All notifications marked as read.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not mark all as read: $e', isError: true);
+      _snack('Could not mark all as read: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -159,7 +160,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
       }
       setState(() => _preferences[module] = next);
     } on Exception catch (e) {
-      _snack('Could not save preference: $e', isError: true);
+      _snack('Could not save preference: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -243,7 +244,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
       }
       _snack('Announcement sent to $sent user(s).');
     } on Exception catch (e) {
-      _snack('Could not send: $e', isError: true);
+      _snack('Could not send: ${friendlyError(e)}', isError: true);
     } finally {
       if (mounted) setState(() => _sending = false);
       await _load();

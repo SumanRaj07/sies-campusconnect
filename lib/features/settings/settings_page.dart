@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../services/auth_service.dart';
@@ -81,7 +82,7 @@ class _SettingsPageState extends State<SettingsPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load settings: $e';
+        _error = 'Could not load settings: ${friendlyError(e)}';
       });
     }
   }
@@ -186,7 +187,7 @@ class _SettingsPageState extends State<SettingsPage> {
       _snack('Backup recorded.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not record backup: $e', isError: true);
+      _snack('Could not record backup: ${friendlyError(e)}', isError: true);
     } finally {
       if (mounted) setState(() => _recordingBackup = false);
     }
@@ -211,7 +212,7 @@ class _SettingsPageState extends State<SettingsPage> {
       _snack('Demo data reset.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not reset demo data: $e', isError: true);
+      _snack('Could not reset demo data: ${friendlyError(e)}', isError: true);
     }
   }
 

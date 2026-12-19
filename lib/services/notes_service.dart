@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
 import 'audit_service.dart';
+import 'auth_service.dart';
 import 'database_service.dart';
 
 /// Notes sharing: upload PDF / DOC / DOCX / PPT / images, organised by
@@ -76,10 +77,7 @@ class NotesService {
     String? description,
     String? subjectId,
   }) async {
-    if (uploadedBy.role != AppRole.teacher &&
-        uploadedBy.role != AppRole.hod &&
-        uploadedBy.role != AppRole.principal &&
-        uploadedBy.role != AppRole.administrator) {
+    if (!AuthService.isStaff(uploadedBy.role)) {
       throw StateError('Only faculty and administrators can publish notes.');
     }
     if (title.trim().isEmpty) {
@@ -186,18 +184,19 @@ class NotesService {
     return true;
   }
 
-  /// Deletes a note and its stored file copy. Only the uploader, an
-  /// administrator or the Principal may delete.
+  /// Deletes a note and its stored file copy. Only a staff uploader,
+  /// an administrator or the Principal may delete — a student/parent
+  /// id on a note never grants delete.
   Future<void> deleteNote({
     required User deletedBy,
     required String materialId,
   }) async {
     final row = await _db.fetchById('study_materials', materialId);
     if (row == null) throw StateError('Note not found.');
-    final isOwner = row['uploaded_by'] == deletedBy.id;
-    if (!isOwner &&
-        deletedBy.role != AppRole.administrator &&
-        deletedBy.role != AppRole.principal) {
+    if (!AuthService.canManageOwnContent(
+      deletedBy,
+      row['uploaded_by'] as String?,
+    )) {
       throw StateError(
         'Only the uploader or an administrator can delete '
         'this note.',

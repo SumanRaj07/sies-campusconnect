@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' as sb;
 
 import '../config/supabase_config.dart';
+import '../core/app_errors.dart';
 import '../data/demo_seed.dart';
 import '../models/models.dart';
 import 'database_service.dart';
@@ -70,10 +71,12 @@ class AuthService extends ChangeNotifier {
         final users = await _readDemoUsers();
         final row = users[userId];
         if (row != null) {
-          final user = User.fromJson(
-            Map<String, dynamic>.from(row['user'] as Map),
-          );
-          if (user.isActive) _currentUser = user;
+          final userMap = Map<String, dynamic>.from(row['user'] as Map);
+          // Unknown role strings are an error, never a silent student.
+          if (isKnownRole(userMap['role'])) {
+            final user = User.fromJson(userMap);
+            if (user.isActive) _currentUser = user;
+          }
         }
       }
     }
@@ -81,7 +84,18 @@ class AuthService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _loadSupabaseUser(String authUserId, [String? email]) async {
+  /// True when [value] is a recognised role string from the database.
+  /// Unknown roles must be treated as an error — never silently
+  /// defaulted to student.
+  static bool isKnownRole(Object? value) {
+    return value is String && AppRole.values.any((r) => r.name == value);
+  }
+
+  /// Loads the `users` profile for a signed-in Supabase Auth user.
+  /// Returns null on success (and sets [_currentUser]), or a distinct
+  /// user-facing error: profile missing, deactivated, unknown role, or
+  /// network failure.
+  Future<String?> _loadSupabaseUser(String authUserId, [String? email]) async {
     try {
       var row = await sb.Supabase.instance.client
           .from('users')
@@ -98,12 +112,29 @@ class AuthService extends ChangeNotifier {
                 .select()
                 .eq('email', email.toLowerCase())
                 .maybeSingle();
-      if (row != null) {
-        final user = User.fromJson(Map<String, dynamic>.from(row));
-        if (user.isActive) _currentUser = user;
+      if (row == null) {
+        _currentUser = null;
+        return 'Your account profile is missing. Contact the administrator.';
       }
-    } on Exception {
+      final userMap = Map<String, dynamic>.from(row);
+      if (!isKnownRole(userMap['role'])) {
+        _currentUser = null;
+        return 'Your account role is not recognised. '
+            'Contact the administrator.';
+      }
+      final user = User.fromJson(userMap);
+      if (!user.isActive) {
+        _currentUser = null;
+        return 'Your account is deactivated. Contact the administrator.';
+      }
+      _currentUser = user;
+      return null;
+    } on Exception catch (e) {
       _currentUser = null;
+      if (isNetworkError(e)) {
+        return 'Could not reach the server. Check your connection.';
+      }
+      return friendlyError(e);
     }
   }
 
@@ -141,22 +172,42 @@ class AuthService extends ChangeNotifier {
         await _registerFailedAttempt(email);
         return 'Invalid email or password.';
       }
-      await _loadSupabaseUser(authUser.id, email);
-      if (_currentUser == null) {
+      final profileError = await _loadSupabaseUser(authUser.id, email);
+      if (profileError != null) {
+        await _recordLoginAttempt(email, false, profileError);
+        // Sign the Auth session back out: no profile, no access. A
+        // network failure is not counted as a failed password attempt.
         await logout();
-        return 'Your account is deactivated. Contact the administrator.';
+        return profileError;
       }
       await _clearFailedAttempts(email);
       await _recordLoginAttempt(email, true, null);
       await _touchLastLogin();
+      await _retryQueuedOps();
       notifyListeners();
       return null;
-    } on sb.AuthException {
+    } on sb.AuthException catch (e) {
+      if (isNetworkError(e)) {
+        return 'Could not reach the server. Check your connection.';
+      }
       await _recordLoginAttempt(email, false, 'Invalid credentials');
       await _registerFailedAttempt(email);
-      return 'Invalid email or password.';
+      return friendlyError(e);
+    } on Exception catch (e) {
+      if (isNetworkError(e)) {
+        return 'Could not reach the server. Check your connection.';
+      }
+      return friendlyError(e);
+    }
+  }
+
+  /// Flushes the offline queue after a successful login. Best-effort:
+  /// a retry failure must never block signing in.
+  Future<void> _retryQueuedOps() async {
+    try {
+      await DatabaseService.instance.retryPendingOps();
     } on Exception {
-      return 'Could not reach the server. Check your connection.';
+      // Queued ops stay queued for the next attempt.
     }
   }
 
@@ -171,7 +222,13 @@ class AuthService extends ChangeNotifier {
       await _registerFailedAttempt(email);
       return 'Invalid email or password.';
     }
-    final user = User.fromJson(Map<String, dynamic>.from(entry['user'] as Map));
+    final userMap = Map<String, dynamic>.from(entry['user'] as Map);
+    if (!isKnownRole(userMap['role'])) {
+      await _recordLoginAttempt(email, false, 'Unknown role');
+      return 'Your account role is not recognised. '
+          'Contact the administrator.';
+    }
+    final user = User.fromJson(userMap);
     if (!user.isActive) {
       await _recordLoginAttempt(email, false, 'Account deactivated');
       return 'Your account is deactivated. Contact the administrator.';
@@ -198,6 +255,9 @@ class AuthService extends ChangeNotifier {
     _currentUser = null;
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_kSessionUserId);
+    // Queued offline writes belong to the outgoing user; never replay
+    // them under the next account.
+    await DatabaseService.instance.clearPendingOps();
     if (SupabaseConfig.isConfigured) {
       try {
         await sb.Supabase.instance.client.auth.signOut();
@@ -224,8 +284,8 @@ class AuthService extends ChangeNotifier {
           cleanEmail,
         );
         return null;
-      } on Exception {
-        return 'Could not send the reset email. Try again later.';
+      } on Exception catch (e) {
+        return 'Could not send the reset email. ${friendlyError(e)}';
       }
     }
     final users = await _readDemoUsers();
@@ -375,8 +435,8 @@ class AuthService extends ChangeNotifier {
           sb.UserAttributes(password: newPassword),
         );
         return null;
-      } on Exception {
-        return 'Could not change the password. Try again later.';
+      } on Exception catch (e) {
+        return 'Could not change the password. ${friendlyError(e)}';
       }
     }
     final users = await _readDemoUsers();
@@ -411,8 +471,8 @@ class AuthService extends ChangeNotifier {
             .update({'is_active': active})
             .eq('id', userId);
         return null;
-      } on Exception {
-        return 'Could not update the account.';
+      } on Exception catch (e) {
+        return 'Could not update the account. ${friendlyError(e)}';
       }
     }
     final users = await _readDemoUsers();
@@ -694,6 +754,29 @@ class AuthService extends ChangeNotifier {
   /// administrator. They may perform every write action in every module.
   static bool canManage(AppRole role) {
     return role == AppRole.principal || role == AppRole.administrator;
+  }
+
+  /// True when [user] may edit/delete/pin content authored by
+  /// [authorId]: principal/administrator always; HOD/teacher only
+  /// their own. Students and parents never manage content, even if a
+  /// row somehow carries their id as author.
+  static bool canManageOwnContent(User user, String? authorId) {
+    if (canManage(user.role)) return true;
+    return isStaff(user.role) && authorId != null && authorId == user.id;
+  }
+
+  /// The department a department-scoped user (HOD/teacher) belongs to.
+  /// Throws a clear [StateError] when it is missing: scoping must fail
+  /// closed (empty/denied), never fall back to unscoped access.
+  static String requireDepartmentId(User user) {
+    final deptId = user.departmentId;
+    if (deptId == null || deptId.isEmpty) {
+      throw StateError(
+        'Your account is not assigned to a department. '
+        'Contact the administrator.',
+      );
+    }
+    return deptId;
   }
 
   /// Write-access matrix: may [role] perform write actions in [module]?

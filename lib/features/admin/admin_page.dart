@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../services/audit_service.dart';
@@ -542,7 +543,7 @@ class _AreaManagerState extends State<_AreaManager> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load ${widget.area.label}: $e';
+        _error = 'Could not load ${widget.area.label}: ${friendlyError(e)}';
       });
     }
   }
@@ -633,7 +634,7 @@ class _AreaManagerState extends State<_AreaManager> {
       _snack('Record archived.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not archive: $e', isError: true);
+      _snack('Could not archive: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -659,7 +660,7 @@ class _AreaManagerState extends State<_AreaManager> {
       _snack('Record restored.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not restore: $e', isError: true);
+      _snack('Could not restore: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -933,7 +934,9 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
       });
     } on Exception catch (e) {
       if (!mounted) return;
-      setState(() => _saveError = 'Could not load options: $e');
+      setState(
+        () => _saveError = 'Could not load options: ${friendlyError(e)}',
+      );
     }
   }
 
@@ -1036,7 +1039,7 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
       if (!mounted) return;
       setState(() {
         _saving = false;
-        _saveError = 'Could not save: $e';
+        _saveError = 'Could not save: ${friendlyError(e)}';
       });
     }
   }
@@ -1065,6 +1068,7 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
                         : null,
                     decoration: const InputDecoration(
                       labelText: 'Department *',
+                      hintText: 'Select a department',
                     ),
                     items: _departments
                         .map(
@@ -1096,7 +1100,10 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
                     initialValue: _subjects.any((s) => s['id'] == _subjectId)
                         ? _subjectId
                         : null,
-                    decoration: const InputDecoration(labelText: 'Subject *'),
+                    decoration: const InputDecoration(
+                      labelText: 'Subject *',
+                      hintText: 'Select a subject',
+                    ),
                     items: _subjects
                         .map(
                           (s) => DropdownMenuItem<String>(
@@ -1246,7 +1253,7 @@ class _AuditHistoryViewState extends State<_AuditHistoryView> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load audit history: $e';
+        _error = 'Could not load audit history: ${friendlyError(e)}';
       });
     }
   }
@@ -1392,7 +1399,7 @@ class _SecurityViewState extends State<_SecurityView> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load security data: $e';
+        _error = 'Could not load security data: ${friendlyError(e)}';
       });
     }
   }
@@ -1437,7 +1444,10 @@ class _SecurityViewState extends State<_SecurityView> {
       _snack('Account ${active ? 'deactivated' : 'activated'}.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not update the account: $e', isError: true);
+      _snack(
+        'Could not update the account: ${friendlyError(e)}',
+        isError: true,
+      );
     }
   }
 

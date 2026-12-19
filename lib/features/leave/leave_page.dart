@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
@@ -10,6 +11,7 @@ import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../services/leave_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Leave management page.
 ///
@@ -84,9 +86,15 @@ class _LeavePageState extends ConsumerState<LeavePage> {
       if (user == null) throw StateError('Not signed in.');
       final users = await _db.fetchAll('users');
       final leaves = await _service.leavesFor(user);
-      final pendingReviews = _canReview
+      var pendingReviews = _canReview
           ? await _service.pendingReviewsFor(user)
           : <Map<String, dynamic>>[];
+      // Never review your own application (HOD included), and an HOD
+      // with no department reviews nothing.
+      pendingReviews = pendingReviews
+          .where((l) => l['applicant_user_id'] != user.id)
+          .toList();
+      if (lacksDepartment(user)) pendingReviews = [];
       final counts = await _service.countsForApplicant(user.id);
       if (!mounted) return;
       setState(() {
@@ -102,7 +110,7 @@ class _LeavePageState extends ConsumerState<LeavePage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load leave applications: $e';
+        _error = 'Could not load leave applications: ${friendlyError(e)}';
       });
     }
   }
@@ -121,7 +129,12 @@ class _LeavePageState extends ConsumerState<LeavePage> {
         return false;
       }
       if (_statusFilter == 'All') return true;
-      return l['status'] == _statusFilter.toLowerCase();
+      final wanted = switch (_statusFilter) {
+        'Accepted' => 'approved',
+        'Declined' => 'rejected',
+        _ => _statusFilter.toLowerCase(),
+      };
+      return l['status'] == wanted;
     }).toList();
   }
 
@@ -209,11 +222,13 @@ class _LeavePageState extends ConsumerState<LeavePage> {
     var saving = false;
 
     Future<DateTime?> pickDate(DateTime initial) async {
+      final first = DateTime.now().subtract(const Duration(days: 30));
+      final last = DateTime.now().add(const Duration(days: 365));
       return showDatePicker(
         context: context,
-        initialDate: initial,
-        firstDate: DateTime.now().subtract(const Duration(days: 30)),
-        lastDate: DateTime.now().add(const Duration(days: 365)),
+        initialDate: clampPickerDate(initial, first, last),
+        firstDate: first,
+        lastDate: last,
       );
     }
 
@@ -346,7 +361,7 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
                         _snack(
-                          'Could not submit the application: $e',
+                          'Could not submit the application: ${friendlyError(e)}',
                           isError: true,
                         );
                       }
@@ -380,6 +395,10 @@ class _LeavePageState extends ConsumerState<LeavePage> {
         'Only HOD, principal or administrator can review leave.',
         isError: true,
       );
+      return;
+    }
+    if (leave['applicant_user_id'] == user.id) {
+      _snack('You cannot review your own leave application.', isError: true);
       return;
     }
     final noteController = TextEditingController();
@@ -460,7 +479,10 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                   );
                   if (context.mounted) Navigator.of(context).pop(true);
                 } on Exception catch (e) {
-                  _snack('Could not save the review: $e', isError: true);
+                  _snack(
+                    'Could not save the review: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: const Text('Save decision'),
@@ -543,7 +565,7 @@ class _LeavePageState extends ConsumerState<LeavePage> {
   }
 
   Widget _buildMyLeaveTab() {
-    const statusFilters = ['All', 'Pending', 'Approved', 'Rejected'];
+    const statusFilters = ['All', 'Pending', 'Accepted', 'Declined'];
     return Padding(
       padding: AppTheme.pagePadding,
       child: Column(
@@ -688,7 +710,7 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                                       await _load();
                                     } on Exception catch (e) {
                                       _snack(
-                                        'Could not cancel: $e',
+                                        'Could not cancel: ${friendlyError(e)}',
                                         isError: true,
                                       );
                                     }
@@ -709,6 +731,7 @@ class _LeavePageState extends ConsumerState<LeavePage> {
   }
 
   Widget _buildReviewTab() {
+    if (lacksDepartment(_user)) return const NoDepartmentView();
     return Padding(
       padding: AppTheme.pagePadding,
       child: Column(
@@ -754,14 +777,21 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                               ),
                             ),
                             const SizedBox(height: 8),
-                            Row(
-                              children: [
-                                ElevatedButton(
-                                  onPressed: () => _showReviewDialog(l),
-                                  child: const Text('Review'),
-                                ),
-                              ],
-                            ),
+                            if (l['applicant_user_id'] == _user?.id)
+                              const Text(
+                                'Your own application — reviewed by the '
+                                'Principal/Administrator.',
+                                style: TextStyle(color: AppTheme.textSecondary),
+                              )
+                            else
+                              Row(
+                                children: [
+                                  ElevatedButton(
+                                    onPressed: () => _showReviewDialog(l),
+                                    child: const Text('Review'),
+                                  ),
+                                ],
+                              ),
                           ],
                         ),
                       );

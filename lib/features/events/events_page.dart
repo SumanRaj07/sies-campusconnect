@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/app_errors.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
@@ -14,6 +15,7 @@ import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../services/event_service.dart';
 import '../../widgets/app_shell.dart';
+import '../../widgets/scope_guard.dart';
 
 /// Events page: college events, publishing as notices, participant
 /// registration, attendance, photos and participation certificates.
@@ -125,7 +127,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = 'Could not load events: $e';
+        _error = 'Could not load events: ${friendlyError(e)}';
       });
     }
   }
@@ -208,7 +210,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
       await file.writeAsString(content);
       _snack('Report saved to ${file.path}');
     } on Exception catch (e) {
-      _snack('Could not save the report: $e', isError: true);
+      _snack('Could not save the report: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -228,7 +230,12 @@ class _EventsPageState extends ConsumerState<EventsPage> {
     // Coordinator must be a staff member, not any user row.
     final coordinators = _users.where((u) {
       final role = AppRole.fromString(u['role'] as String? ?? '');
-      return AuthService.isStaff(role);
+      if (!AuthService.isStaff(role)) return false;
+      // HOD picks a coordinator from their own department.
+      if (user.role == AppRole.hod && u['department_id'] != user.departmentId) {
+        return false;
+      }
+      return true;
     }).toList();
     final titleController = TextEditingController();
     final descController = TextEditingController();
@@ -245,11 +252,13 @@ class _EventsPageState extends ConsumerState<EventsPage> {
     var saving = false;
 
     Future<DateTime?> pickDateTime(DateTime initial) async {
+      final first = DateTime.now();
+      final last = first.add(const Duration(days: 365));
       final date = await showDatePicker(
         context: context,
-        initialDate: initial,
-        firstDate: DateTime.now(),
-        lastDate: DateTime.now().add(const Duration(days: 365)),
+        initialDate: clampPickerDate(initial, first, last),
+        firstDate: first,
+        lastDate: last,
       );
       if (date == null) return null;
       if (!mounted) return null;
@@ -333,6 +342,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                       initialValue: coordinatorId,
                       decoration: const InputDecoration(
                         labelText: 'Coordinator',
+                        hintText: 'Select a coordinator',
                       ),
                       items: [
                         for (final u in coordinators)
@@ -442,7 +452,10 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                         if (context.mounted) Navigator.of(context).pop(true);
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
-                        _snack('Could not create the event: $e', isError: true);
+                        _snack(
+                          'Could not create the event: ${friendlyError(e)}',
+                          isError: true,
+                        );
                       }
                     },
               child: saving
@@ -480,7 +493,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
       attendance = await _service.attendanceFor(eventId);
       myAttendance = await _service.myAttendance(eventId, user.id);
     } on Exception catch (e) {
-      _snack('Could not load participants: $e', isError: true);
+      _snack('Could not load participants: ${friendlyError(e)}', isError: true);
     }
     final attendanceByUser = {
       for (final a in attendance) a['user_id'] as String: a['status'] as String,
@@ -574,7 +587,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                                 await _showDetail(event);
                               } on Exception catch (e) {
                                 _snack(
-                                  'Could not mark attendance: $e',
+                                  'Could not mark attendance: ${friendlyError(e)}',
                                   isError: true,
                                 );
                               }
@@ -602,7 +615,10 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                   _snack('Event published to the notice board.');
                   await _load();
                 } on Exception catch (e) {
-                  _snack('Could not publish: $e', isError: true);
+                  _snack(
+                    'Could not publish: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: const Text('Publish'),
@@ -658,7 +674,10 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                   _snack('Event deleted.');
                   await _load();
                 } on Exception catch (e) {
-                  _snack('Could not delete: $e', isError: true);
+                  _snack(
+                    'Could not delete: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: const Text(
@@ -675,7 +694,10 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                   _snack('Registration cancelled.');
                   await _load();
                 } on Exception catch (e) {
-                  _snack('Could not cancel: $e', isError: true);
+                  _snack(
+                    'Could not cancel: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: const Text('Cancel registration'),
@@ -689,7 +711,10 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                   _snack('Registered for the event.');
                   await _load();
                 } on Exception catch (e) {
-                  _snack('Could not register: $e', isError: true);
+                  _snack(
+                    'Could not register: ${friendlyError(e)}',
+                    isError: true,
+                  );
                 }
               },
               child: const Text('Register'),
@@ -718,7 +743,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
       _snack('Photo added to the event.');
       await _load();
     } on Exception catch (e) {
-      _snack('Could not add the photo: $e', isError: true);
+      _snack('Could not add the photo: ${friendlyError(e)}', isError: true);
     }
   }
 
@@ -823,6 +848,12 @@ class _EventsPageState extends ConsumerState<EventsPage> {
 
   @override
   Widget build(BuildContext context) {
+    // HOD manages their department's events; without a department
+    // there is no scope to manage (teachers/students still see
+    // published college events).
+    if (_user?.role == AppRole.hod && lacksDepartment(_user)) {
+      return const AppShell(title: 'Events', body: NoDepartmentView());
+    }
     if (!_canAccess) {
       return const AppShell(
         title: 'Events',
