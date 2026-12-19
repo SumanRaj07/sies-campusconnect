@@ -36,6 +36,11 @@ class _SettingsPageState extends State<SettingsPage> {
 
   User get _user => AuthService.instance.currentUser!;
 
+  /// Backup recording and demo-data reset are college-wide write
+  /// actions: Principal/Administrator only. Every role may change
+  /// only their own profile settings and password here.
+  bool get _canManageSettings => AuthService.canManage(_user.role);
+
   @override
   void initState() {
     super.initState();
@@ -57,12 +62,14 @@ class _SettingsPageState extends State<SettingsPage> {
     });
     try {
       final db = DatabaseService.instance;
-      final backups = await db.fetchAll(
-        'backup_logs',
-        orderBy: 'started_at',
-        ascending: false,
-        limit: 10,
-      );
+      final backups = _canManageSettings
+          ? await db.fetchAll(
+              'backup_logs',
+              orderBy: 'started_at',
+              ascending: false,
+              limit: 10,
+            )
+          : <Map<String, dynamic>>[];
       final departments = await db.fetchAll('departments');
       if (!mounted) return;
       setState(() {
@@ -159,6 +166,13 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _recordBackup() async {
+    if (!_canManageSettings) {
+      _snack(
+        'Only the Principal or Administrator can record backups.',
+        isError: true,
+      );
+      return;
+    }
     setState(() => _recordingBackup = true);
     try {
       final now = DateTime.now().toIso8601String();
@@ -179,15 +193,26 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _resetDemoData() async {
+    if (!_canManageSettings) {
+      _snack(
+        'Only the Principal or Administrator can reset demo data.',
+        isError: true,
+      );
+      return;
+    }
     final ok = await _confirm(
       'Reset demo data',
       'This restores all demo data to the original seed and discards '
-      'every change made in demo mode. Continue?',
+          'every change made in demo mode. Continue?',
     );
     if (!ok) return;
-    await DatabaseService.instance.resetDemoData();
-    _snack('Demo data reset.');
-    await _load();
+    try {
+      await DatabaseService.instance.resetDemoData();
+      _snack('Demo data reset.');
+      await _load();
+    } on Exception catch (e) {
+      _snack('Could not reset demo data: $e', isError: true);
+    }
   }
 
   @override
@@ -198,254 +223,253 @@ class _SettingsPageState extends State<SettingsPage> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: AppTheme.pagePadding,
+          ? Center(
+              child: Padding(
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: _load,
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : SingleChildScrollView(
+              padding: AppTheme.pagePadding,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  AppTheme.card(
                     child: Column(
-                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          _error!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: AppTheme.error),
+                          'Profile',
+                          style: Theme.of(context).textTheme.titleLarge,
                         ),
-                        const SizedBox(height: 12),
-                        ElevatedButton(
-                          onPressed: _load,
-                          child: const Text('Retry'),
+                        const SizedBox(height: 8),
+                        _row('Name', _user.fullName),
+                        _row('Email', _user.email),
+                        _row('Role', _user.role.label),
+                        _row('Department', _departmentName(_user.departmentId)),
+                        _row(
+                          'Account',
+                          _user.isActive ? 'Active' : 'Deactivated',
+                        ),
+                        _row(
+                          'Last login',
+                          _user.lastLoginAt == null
+                              ? '—'
+                              : DateFormat('d MMM yyyy, h:mm a')
+                                    .format(_user.lastLoginAt!),
                         ),
                       ],
                     ),
                   ),
-                )
-              : SingleChildScrollView(
-                  padding: AppTheme.pagePadding,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      AppTheme.card(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Profile',
-                              style: Theme.of(context).textTheme.titleLarge,
-                            ),
-                            const SizedBox(height: 8),
-                            _row('Name', _user.fullName),
-                            _row('Email', _user.email),
-                            _row('Role', _user.role.label),
-                            _row(
-                              'Department',
-                              _departmentName(_user.departmentId),
-                            ),
-                            _row(
-                              'Account',
-                              _user.isActive ? 'Active' : 'Deactivated',
-                            ),
-                            _row(
-                              'Last login',
-                              _user.lastLoginAt == null
-                                  ? '—'
-                                  : DateFormat(
-                                      'd MMM yyyy, h:mm a',
-                                    ).format(_user.lastLoginAt!),
-                            ),
-                          ],
+                  const SizedBox(height: 16),
+                  AppTheme.card(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Change password',
+                          style: Theme.of(context).textTheme.titleLarge,
                         ),
-                      ),
-                      const SizedBox(height: 16),
-                      AppTheme.card(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Change password',
-                              style: Theme.of(context).textTheme.titleLarge,
-                            ),
-                            const SizedBox(height: 12),
-                            TextField(
-                              controller: _currentController,
-                              decoration: const InputDecoration(
-                                labelText: 'Current password',
-                              ),
-                              obscureText: true,
-                            ),
-                            const SizedBox(height: 12),
-                            TextField(
-                              controller: _newController,
-                              decoration: const InputDecoration(
-                                labelText: 'New password (min 8 characters)',
-                              ),
-                              obscureText: true,
-                            ),
-                            const SizedBox(height: 12),
-                            TextField(
-                              controller: _confirmController,
-                              decoration: const InputDecoration(
-                                labelText: 'Confirm new password',
-                              ),
-                              obscureText: true,
-                            ),
-                            if (_passwordMessage != null) ...[
-                              const SizedBox(height: 8),
-                              Text(
-                                _passwordMessage!,
-                                style: TextStyle(
-                                  color: _passwordError
-                                      ? AppTheme.error
-                                      : AppTheme.success,
-                                ),
-                              ),
-                            ],
-                            const SizedBox(height: 12),
-                            ElevatedButton(
-                              onPressed: _changingPassword
-                                  ? null
-                                  : _changePassword,
-                              child: _changingPassword
-                                  ? const SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : const Text('Change password'),
-                            ),
-                          ],
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _currentController,
+                          decoration: const InputDecoration(
+                            labelText: 'Current password',
+                          ),
+                          obscureText: true,
                         ),
-                      ),
-                      const SizedBox(height: 16),
-                      AppTheme.card(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Notification settings',
-                              style: Theme.of(context).textTheme.titleLarge,
-                            ),
-                            const SizedBox(height: 8),
-                            const Text(
-                              'Choose which updates reach you, per type, '
-                              'from the Notifications page.',
-                              style: TextStyle(color: AppTheme.textSecondary),
-                            ),
-                            const SizedBox(height: 8),
-                            OutlinedButton.icon(
-                              onPressed: () => context.go('/notifications'),
-                              icon: const Icon(Icons.notifications_outlined),
-                              label: const Text('Open notification settings'),
-                            ),
-                          ],
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _newController,
+                          decoration: const InputDecoration(
+                            labelText: 'New password (min 8 characters)',
+                          ),
+                          obscureText: true,
                         ),
-                      ),
-                      const SizedBox(height: 16),
-                      AppTheme.card(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Backup',
-                              style: Theme.of(context).textTheme.titleLarge,
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _confirmController,
+                          decoration: const InputDecoration(
+                            labelText: 'Confirm new password',
+                          ),
+                          obscureText: true,
+                        ),
+                        if (_passwordMessage != null) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            _passwordMessage!,
+                            style: TextStyle(
+                              color: _passwordError
+                                  ? AppTheme.error
+                                  : AppTheme.success,
                             ),
-                            const SizedBox(height: 8),
-                            if (_backupLogs.isEmpty)
-                              const Text(
-                                'No backups recorded yet.',
-                                style: TextStyle(color: AppTheme.textSecondary),
-                              )
-                            else
-                              for (final b in _backupLogs)
-                                Padding(
-                                  padding: const EdgeInsets.only(bottom: 6),
-                                  child: Row(
-                                    children: [
-                                      AppTheme.statusChip(
-                                        b['status'] as String? ?? '',
-                                        (b['status'] as String?) == 'success'
-                                            ? AppTheme.success
-                                            : AppTheme.warning,
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          '${b['backup_type']} • '
-                                          '${DateFormat('d MMM yyyy, h:mm a').format(DateTime.tryParse(b['started_at'] as String? ?? '') ?? DateTime.now())}',
-                                        ),
-                                      ),
-                                    ],
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        ElevatedButton(
+                          onPressed: _changingPassword ? null : _changePassword,
+                          child: _changingPassword
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
                                   ),
-                                ),
-                            const SizedBox(height: 8),
-                            ElevatedButton.icon(
-                              onPressed: _recordingBackup ? null : _recordBackup,
-                              icon: const Icon(Icons.backup_outlined),
-                              label: const Text('Record manual backup'),
-                            ),
-                            const SizedBox(height: 8),
-                            const Text(
-                              'In demo mode the data lives on this device '
-                              'only — export reports regularly.',
-                              style: TextStyle(color: AppTheme.textSecondary, fontSize: 12),
-                            ),
-                          ],
+                                )
+                              : const Text('Change password'),
                         ),
-                      ),
-                      const SizedBox(height: 16),
-                      AppTheme.card(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'App info',
-                              style: Theme.of(context).textTheme.titleLarge,
-                            ),
-                            const SizedBox(height: 8),
-                            _row('App', 'SIES CampusConnect 1.0.0+1'),
-                            _row(
-                              'Mode',
-                              db.isDemoMode
-                                  ? 'Demo mode — data stored locally on this device only'
-                                  : 'Connected (Supabase)',
-                            ),
-                            _row(
-                              'Sync status',
-                              switch (db.syncStatus) {
-                                SyncStatus.synced => 'Synced',
-                                SyncStatus.pending => 'Pending sync',
-                                SyncStatus.offline => 'Offline',
-                              },
-                            ),
-                            _row('College', 'SIES College of Commerce and Economics, Mumbai'),
-                            if (db.isDemoMode) ...[
-                              const SizedBox(height: 12),
-                              OutlinedButton(
-                                onPressed: _resetDemoData,
-                                child: const Text('Reset demo data'),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      SizedBox(
-                        width: double.infinity,
-                        child: OutlinedButton.icon(
-                          onPressed: () async {
-                            final ok = await _confirm(
-                              'Log out',
-                              'Sign out of SIES CampusConnect?',
-                            );
-                            if (ok) await AuthService.instance.logout();
-                          },
-                          icon: const Icon(Icons.logout),
-                          label: const Text('Log out'),
-                        ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
+                  const SizedBox(height: 16),
+                  AppTheme.card(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Notification settings',
+                          style: Theme.of(context).textTheme.titleLarge,
+                        ),
+                        const SizedBox(height: 8),
+                        const Text(
+                          'Choose which updates reach you, per type, '
+                          'from the Notifications page.',
+                          style: TextStyle(color: AppTheme.textSecondary),
+                        ),
+                        const SizedBox(height: 8),
+                        OutlinedButton.icon(
+                          onPressed: () => context.go('/notifications'),
+                          icon: const Icon(Icons.notifications_outlined),
+                          label: const Text('Open notification settings'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (_canManageSettings) ...[
+                    const SizedBox(height: 16),
+                    AppTheme.card(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Backup',
+                            style: Theme.of(context).textTheme.titleLarge,
+                          ),
+                          const SizedBox(height: 8),
+                          if (_backupLogs.isEmpty)
+                            const Text(
+                              'No backups recorded yet.',
+                              style: TextStyle(color: AppTheme.textSecondary),
+                            )
+                          else
+                            for (final b in _backupLogs)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 6),
+                                child: Row(
+                                  children: [
+                                    AppTheme.statusChip(
+                                      b['status'] as String? ?? '',
+                                      (b['status'] as String?) == 'success'
+                                          ? AppTheme.success
+                                          : AppTheme.warning,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        '${b['backup_type']} • '
+                                        '${DateFormat('d MMM yyyy, h:mm a').format(DateTime.tryParse(b['started_at'] as String? ?? '') ?? DateTime.now())}',
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          const SizedBox(height: 8),
+                          ElevatedButton.icon(
+                            onPressed: _recordingBackup ? null : _recordBackup,
+                            icon: const Icon(Icons.backup_outlined),
+                            label: const Text('Record manual backup'),
+                          ),
+                          const SizedBox(height: 8),
+                          const Text(
+                            'In demo mode the data lives on this device '
+                            'only — export reports regularly.',
+                            style: TextStyle(
+                              color: AppTheme.textSecondary,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 16),
+                  AppTheme.card(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'App info',
+                          style: Theme.of(context).textTheme.titleLarge,
+                        ),
+                        const SizedBox(height: 8),
+                        _row('App', 'SIES CampusConnect 1.0.0+1'),
+                        _row(
+                          'Mode',
+                          db.isDemoMode
+                              ? 'Demo mode — data stored locally on this device only'
+                              : 'Connected (Supabase)',
+                        ),
+                        _row('Sync status', switch (db.syncStatus) {
+                          SyncStatus.synced => 'Synced',
+                          SyncStatus.pending => 'Pending sync',
+                          SyncStatus.offline => 'Offline',
+                        }),
+                        _row(
+                          'College',
+                          'SIES College of Commerce and Economics, Mumbai',
+                        ),
+                        if (db.isDemoMode && _canManageSettings) ...[
+                          const SizedBox(height: 12),
+                          OutlinedButton(
+                            onPressed: _resetDemoData,
+                            child: const Text('Reset demo data'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        final ok = await _confirm(
+                          'Log out',
+                          'Sign out of SIES CampusConnect?',
+                        );
+                        if (ok) await AuthService.instance.logout();
+                      },
+                      icon: const Icon(Icons.logout),
+                      label: const Text('Log out'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
     );
   }
 

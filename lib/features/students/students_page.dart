@@ -40,11 +40,14 @@ class _StudentsPageState extends State<StudentsPage> {
   List<Map<String, dynamic>> _departments = [];
   List<Map<String, dynamic>> _attendance = [];
 
+  /// Student record linked to a parent user (parent scoping).
+  String? _ownStudentId;
+
   User get _user => AuthService.instance.currentUser!;
-  bool get _canEdit =>
-      _user.role == AppRole.principal ||
-      _user.role == AppRole.administrator ||
-      _user.role == AppRole.hod;
+
+  /// Principal / Administrator / HOD manage students; teacher, student
+  /// and parent are read-only here.
+  bool get _canEdit => AuthService.canWrite(_user.role, AppModule.students);
 
   @override
   void initState() {
@@ -65,10 +68,18 @@ class _StudentsPageState extends State<StudentsPage> {
     });
     try {
       final service = StudentService.instance;
+      // HOD and teacher are scoped to their own department.
       final students = await service.listStudents(
         includeArchived: true,
-        departmentId: _user.role == AppRole.hod ? _user.departmentId : null,
+        departmentId: AuthService.isDepartmentScoped(_user.role)
+            ? _user.departmentId
+            : null,
       );
+      String? ownStudentId;
+      if (_user.role == AppRole.parent) {
+        final child = await AuthService.instance.childOfParent(_user.id);
+        ownStudentId = child?.id;
+      }
       final db = DatabaseService.instance;
       final courses = await db.fetchAll('courses');
       final divisions = await db.fetchAll('divisions');
@@ -81,6 +92,7 @@ class _StudentsPageState extends State<StudentsPage> {
         _divisions = divisions;
         _departments = departments;
         _attendance = attendance;
+        _ownStudentId = ownStudentId;
         _loading = false;
       });
     } on Exception catch (e) {
@@ -97,6 +109,9 @@ class _StudentsPageState extends State<StudentsPage> {
     if (_user.role == AppRole.student) {
       rows = rows.where((r) => r['user_id'] == _user.id).toList();
     }
+    if (_user.role == AppRole.parent) {
+      rows = rows.where((r) => r['id'] == _ownStudentId).toList();
+    }
     if (!_showArchived) {
       rows = rows.where((r) => r['is_deleted'] != true).toList();
     }
@@ -107,7 +122,9 @@ class _StudentsPageState extends State<StudentsPage> {
       rows = rows.where((r) => r['division_id'] == _divisionFilter).toList();
     }
     if (_semesterFilter != null) {
-      rows = rows.where((r) => r['semester_number'] == _semesterFilter).toList();
+      rows = rows
+          .where((r) => r['semester_number'] == _semesterFilter)
+          .toList();
     }
     if (_query.isNotEmpty) {
       rows = rows.where((r) => StudentService.matchesQuery(r, _query)).toList();
@@ -144,6 +161,17 @@ class _StudentsPageState extends State<StudentsPage> {
     );
   }
 
+  /// Defence in depth: write handlers re-check permission even though
+  /// their buttons are already hidden for read-only roles.
+  bool _guardWrite() {
+    if (_canEdit) return true;
+    _snack(
+      'You do not have permission to change student records.',
+      isError: true,
+    );
+    return false;
+  }
+
   Future<bool> _confirm(String title, String body) async {
     final result = await showDialog<bool>(
       context: context,
@@ -166,23 +194,41 @@ class _StudentsPageState extends State<StudentsPage> {
   }
 
   Future<void> _exportCsv() async {
-    final csv = StudentService.buildExportCsv(_filtered);
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: 'Export students as CSV',
-      fileName: ReportService.fileNameFor('students', 'csv'),
-      bytes: utf8.encode(csv),
-    );
-    if (path != null) _snack('Exported ${_filtered.length} student(s).');
+    if (!_guardWrite()) return;
+    try {
+      final csv = StudentService.buildExportCsv(_filtered);
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'Export students as CSV',
+        fileName: ReportService.fileNameFor('students', 'csv'),
+        bytes: utf8.encode(csv),
+      );
+      if (path != null) _snack('Exported ${_filtered.length} student(s).');
+    } on Exception catch (e) {
+      _snack('Could not export: $e', isError: true);
+    }
   }
 
   Future<void> _importCsv() async {
-    final result = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['csv'],
-      withData: true,
-    );
+    if (!_guardWrite()) return;
+    final FilePickerResult? result;
+    try {
+      result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['csv'],
+        withData: true,
+      );
+    } on Exception catch (e) {
+      _snack('Could not open the CSV file: $e', isError: true);
+      return;
+    }
     if (result == null || result.files.single.bytes == null) return;
-    final text = utf8.decode(result.files.single.bytes!);
+    final String text;
+    try {
+      text = utf8.decode(result.files.single.bytes!);
+    } on Exception {
+      _snack('That file is not a readable CSV file.', isError: true);
+      return;
+    }
     final parsed = StudentService.parseImportCsv(text);
     if (parsed.isEmpty) {
       _snack('No rows found in the CSV file.', isError: true);
@@ -200,15 +246,30 @@ class _StudentsPageState extends State<StudentsPage> {
         skipped++;
         continue;
       }
+      // Foreign keys in the CSV must reference existing rows, and the
+      // division must belong to the course.
+      final courseDivisions = _divisions
+          .where((d) => d['course_id'] == courseId)
+          .toList();
+      final courseExists = _courses.any((c) => c['id'] == courseId);
+      final resolvedDivisionId = divisionId.isEmpty
+          ? (courseDivisions.isEmpty
+                ? ''
+                : courseDivisions.first['id'] as String)
+          : divisionId;
+      if (!courseExists ||
+          resolvedDivisionId.isEmpty ||
+          !courseDivisions.any((d) => d['id'] == resolvedDivisionId)) {
+        skipped++;
+        continue;
+      }
       try {
         await StudentService.instance.createStudent(
           actor: _user,
           fullName: name,
           email: email,
           rollNumber: roll,
-          divisionId: divisionId.isEmpty
-              ? (_divisions.isEmpty ? '' : _divisions.first['id'] as String)
-              : divisionId,
+          divisionId: resolvedDivisionId,
           courseId: courseId,
           semesterNumber: int.tryParse(row['semester_number'] ?? '1') ?? 1,
           guardianName: row['guardian_name'],
@@ -224,11 +285,18 @@ class _StudentsPageState extends State<StudentsPage> {
   }
 
   Future<void> _openForm({Map<String, dynamic>? existing}) async {
+    if (!_guardWrite()) return;
+    // HOD manages only their own department's courses.
+    final courses = _user.role == AppRole.hod && _user.departmentId != null
+        ? _courses
+              .where((c) => c['department_id'] == _user.departmentId)
+              .toList()
+        : _courses;
     final saved = await showDialog<bool>(
       context: context,
       builder: (context) => _StudentFormDialog(
         existing: existing,
-        courses: _courses,
+        courses: courses,
         divisions: _divisions,
         existingRolls: _students
             .map((s) => s['roll_number'] as String?)
@@ -240,14 +308,18 @@ class _StudentsPageState extends State<StudentsPage> {
   }
 
   Future<void> _archive(Map<String, dynamic> row) async {
+    if (!_guardWrite()) return;
     final ok = await _confirm(
       'Archive student',
       'Archive ${row['full_name']} (${row['roll_number']})? The record '
-      'is kept and can be restored later.',
+          'is kept and can be restored later.',
     );
     if (!ok) return;
     try {
-      await StudentService.instance.archiveStudent(actor: _user, studentRow: row);
+      await StudentService.instance.archiveStudent(
+        actor: _user,
+        studentRow: row,
+      );
       _snack('Student archived.');
       await _load();
     } on Exception catch (e) {
@@ -256,8 +328,12 @@ class _StudentsPageState extends State<StudentsPage> {
   }
 
   Future<void> _restore(Map<String, dynamic> row) async {
+    if (!_guardWrite()) return;
     try {
-      await StudentService.instance.restoreStudent(actor: _user, studentRow: row);
+      await StudentService.instance.restoreStudent(
+        actor: _user,
+        studentRow: row,
+      );
       _snack('Student restored.');
       await _load();
     } on Exception catch (e) {
@@ -266,38 +342,49 @@ class _StudentsPageState extends State<StudentsPage> {
   }
 
   Future<void> _transfer(Map<String, dynamic> row) async {
+    if (!_guardWrite()) return;
+    final divisions = _divisions
+        .where((d) => d['course_id'] == row['course_id'])
+        .toList();
     final target = await showDialog<String>(
       context: context,
       builder: (context) {
         String? selected;
-        return AlertDialog(
-          title: const Text('Transfer division'),
-          content: StatefulBuilder(
-            builder: (context, setDialogState) => DropdownButtonFormField<String>(
-              initialValue: selected,
-              hint: const Text('Select new division'),
-              items: _divisions
-                  .where((d) => d['course_id'] == row['course_id'])
-                  .map(
-                    (d) => DropdownMenuItem<String>(
-                      value: d['id'] as String,
-                      child: Text('Division ${d['name']}'),
-                    ),
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('Transfer division'),
+            content: divisions.isEmpty
+                ? const Text(
+                    'No divisions available for this course — '
+                    'add divisions first.',
+                    style: TextStyle(color: AppTheme.textSecondary),
                   )
-                  .toList(),
-              onChanged: (v) => setDialogState(() => selected = v),
-            ),
+                : DropdownButtonFormField<String>(
+                    initialValue: selected,
+                    hint: const Text('Select new division'),
+                    items: divisions
+                        .map(
+                          (d) => DropdownMenuItem<String>(
+                            value: d['id'] as String,
+                            child: Text('Division ${d['name']}'),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setDialogState(() => selected = v),
+                  ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: selected == null
+                    ? null
+                    : () => Navigator.of(context).pop(selected),
+                child: const Text('Transfer'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.of(context).pop(selected),
-              child: const Text('Transfer'),
-            ),
-          ],
         );
       },
     );
@@ -316,56 +403,71 @@ class _StudentsPageState extends State<StudentsPage> {
   }
 
   Future<void> _promote() async {
+    if (!_guardWrite()) return;
+    final courses = _user.role == AppRole.hod && _user.departmentId != null
+        ? _courses
+              .where((c) => c['department_id'] == _user.departmentId)
+              .toList()
+        : _courses;
     final picked = await showDialog<(String, int)>(
       context: context,
       builder: (context) {
         String? courseId;
         int semester = 3;
-        return AlertDialog(
-          title: const Text('Promote to next semester'),
-          content: StatefulBuilder(
-            builder: (context, setDialogState) => Column(
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('Promote to next semester'),
+            content: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                DropdownButtonFormField<String>(
-                  initialValue: courseId,
-                  hint: const Text('Course'),
-                  items: _courses
-                      .map(
-                        (c) => DropdownMenuItem<String>(
-                          value: c['id'] as String,
-                          child: Text(c['name'] as String),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (v) => setDialogState(() => courseId = v),
-                ),
+                if (courses.isEmpty)
+                  const Text(
+                    'No courses available — add courses first.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  )
+                else
+                  DropdownButtonFormField<String>(
+                    initialValue: courseId,
+                    hint: const Text('Course'),
+                    items: courses
+                        .map(
+                          (c) => DropdownMenuItem<String>(
+                            value: c['id'] as String,
+                            child: Text(c['name'] as String),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setDialogState(() => courseId = v),
+                  ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<int>(
                   initialValue: semester,
                   decoration: const InputDecoration(labelText: 'From semester'),
                   items: [1, 2, 3, 4, 5, 6]
                       .map(
-                        (n) => DropdownMenuItem(value: n, child: Text('Semester $n')),
+                        (n) => DropdownMenuItem(
+                          value: n,
+                          child: Text('Semester $n'),
+                        ),
                       )
                       .toList(),
                   onChanged: (v) => setDialogState(() => semester = v ?? 3),
                 ),
               ],
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.of(context).pop(
-                courseId == null ? null : (courseId!, semester),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Cancel'),
               ),
-              child: const Text('Promote'),
-            ),
-          ],
+              ElevatedButton(
+                onPressed: courseId == null
+                    ? null
+                    : () => Navigator.of(context).pop((courseId!, semester)),
+                child: const Text('Promote'),
+              ),
+            ],
+          ),
         );
       },
     );
@@ -373,7 +475,7 @@ class _StudentsPageState extends State<StudentsPage> {
     final ok = await _confirm(
       'Promote students',
       'Promote all enrolled students of the selected course from '
-      'semester ${picked.$2} to semester ${picked.$2 + 1}?',
+          'semester ${picked.$2} to semester ${picked.$2 + 1}?',
     );
     if (!ok) return;
     try {
@@ -407,7 +509,10 @@ class _StudentsPageState extends State<StudentsPage> {
               _detail('Email', row['email'] as String? ?? '—'),
               _detail('Course', _courseName(row['course_id'] as String)),
               _detail('Division', _divisionName(row['division_id'] as String)),
-              _detail('Department', _departmentName(row['course_id'] as String)),
+              _detail(
+                'Department',
+                _departmentName(row['course_id'] as String),
+              ),
               _detail('Semester', '${row['semester_number']}'),
               _detail('Status', row['admission_status'] as String? ?? '—'),
               _detail('Date of birth', row['date_of_birth'] as String? ?? '—'),
@@ -415,13 +520,19 @@ class _StudentsPageState extends State<StudentsPage> {
               _detail('Phone', row['phone'] as String? ?? '—'),
               _detail('Address', row['address'] as String? ?? '—'),
               _detail('Guardian', row['guardian_name'] as String? ?? '—'),
-              _detail('Guardian phone', row['guardian_phone'] as String? ?? '—'),
+              _detail(
+                'Guardian phone',
+                row['guardian_phone'] as String? ?? '—',
+              ),
               _detail(
                 'Emergency contact',
                 '${row['emergency_contact_name'] ?? '—'}'
-                ' (${row['emergency_contact_phone'] ?? '—'})',
+                    ' (${row['emergency_contact_phone'] ?? '—'})',
               ),
-              _detail('Admission date', row['admission_date'] as String? ?? '—'),
+              _detail(
+                'Admission date',
+                row['admission_date'] as String? ?? '—',
+              ),
               _detail(
                 'Attendance',
                 pct == null ? 'No records yet' : '${pct.toStringAsFixed(1)}%',
@@ -455,21 +566,28 @@ class _StudentsPageState extends State<StudentsPage> {
   }
 
   Future<void> _downloadIdCard(Map<String, dynamic> row) async {
-    final bytes = await ReportService.buildIdCardPdf(
-      fullName: row['full_name'] as String,
-      rollNumber: row['roll_number'] as String,
-      courseName: _courseName(row['course_id'] as String),
-      divisionName: _divisionName(row['division_id'] as String),
-      semesterLabel: 'Semester ${row['semester_number']}',
-      guardianName: row['guardian_name'] as String? ?? '—',
-      admissionStatus: row['admission_status'] as String? ?? '—',
-    );
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: 'Save student ID card',
-      fileName: ReportService.fileNameFor('id-card-${row['roll_number']}', 'pdf'),
-      bytes: bytes,
-    );
-    if (path != null) _snack('ID card saved.');
+    try {
+      final bytes = await ReportService.buildIdCardPdf(
+        fullName: row['full_name'] as String,
+        rollNumber: row['roll_number'] as String,
+        courseName: _courseName(row['course_id'] as String),
+        divisionName: _divisionName(row['division_id'] as String),
+        semesterLabel: 'Semester ${row['semester_number']}',
+        guardianName: row['guardian_name'] as String? ?? '—',
+        admissionStatus: row['admission_status'] as String? ?? '—',
+      );
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save student ID card',
+        fileName: ReportService.fileNameFor(
+          'id-card-${row['roll_number']}',
+          'pdf',
+        ),
+        bytes: bytes,
+      );
+      if (path != null) _snack('ID card saved.');
+    } on Exception catch (e) {
+      _snack('Could not create the ID card: $e', isError: true);
+    }
   }
 
   Widget _detail(String label, String value) {
@@ -509,175 +627,172 @@ class _StudentsPageState extends State<StudentsPage> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: AppTheme.pagePadding,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
+          ? Center(
+              child: Padding(
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: _load,
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    TextField(
+                      controller: _searchController,
+                      decoration: const InputDecoration(
+                        hintText: 'Search name, roll number or email',
+                        prefixIcon: Icon(Icons.search),
+                      ),
+                      onChanged: (v) => setState(() => _query = v),
+                    ),
+                    const SizedBox(height: 12),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          _filterDropdown<String>(
+                            hint: 'All courses',
+                            value: _courseFilter,
+                            items: _courses.map(
+                              (c) => DropdownMenuItem<String>(
+                                value: c['id'] as String,
+                                child: Text(c['name'] as String),
+                              ),
+                            ),
+                            onChanged: (v) => setState(() {
+                              _courseFilter = v;
+                              _divisionFilter = null;
+                            }),
+                          ),
+                          const SizedBox(width: 8),
+                          _filterDropdown<String>(
+                            hint: 'All divisions',
+                            value: _divisionFilter,
+                            items: _divisions
+                                .where(
+                                  (d) =>
+                                      _courseFilter == null ||
+                                      d['course_id'] == _courseFilter,
+                                )
+                                .map(
+                                  (d) => DropdownMenuItem<String>(
+                                    value: d['id'] as String,
+                                    child: Text(
+                                      '${_courseName(d['course_id'] as String)} – Div ${d['name']}',
+                                    ),
+                                  ),
+                                ),
+                            onChanged: (v) =>
+                                setState(() => _divisionFilter = v),
+                          ),
+                          const SizedBox(width: 8),
+                          _filterDropdown<int>(
+                            hint: 'All semesters',
+                            value: _semesterFilter,
+                            items: [1, 2, 3, 4, 5, 6].map(
+                              (n) => DropdownMenuItem(
+                                value: n,
+                                child: Text('Semester $n'),
+                              ),
+                            ),
+                            onChanged: (v) =>
+                                setState(() => _semesterFilter = v),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
                       children: [
                         Text(
-                          _error!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: AppTheme.error),
+                          '${rows.length} student(s)',
+                          style: Theme.of(context).textTheme.titleMedium,
                         ),
-                        const SizedBox(height: 12),
-                        ElevatedButton(
-                          onPressed: _load,
-                          child: const Text('Retry'),
+                        const Spacer(),
+                        if (_canEdit) ...[
+                          TextButton.icon(
+                            onPressed: _exportCsv,
+                            icon: const Icon(Icons.download_outlined),
+                            label: const Text('Export CSV'),
+                          ),
+                          TextButton.icon(
+                            onPressed: _importCsv,
+                            icon: const Icon(Icons.upload_outlined),
+                            label: const Text('Import CSV'),
+                          ),
+                          TextButton.icon(
+                            onPressed: _promote,
+                            icon: const Icon(Icons.trending_up_outlined),
+                            label: const Text('Promote'),
+                          ),
+                        ],
+                        TextButton(
+                          onPressed: () =>
+                              setState(() => _showArchived = !_showArchived),
+                          child: Text(
+                            _showArchived ? 'Hide archived' : 'Show archived',
+                          ),
                         ),
                       ],
                     ),
-                  ),
-                )
-              : RefreshIndicator(
-                  onRefresh: _load,
-                  child: SingleChildScrollView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: AppTheme.pagePadding,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        TextField(
-                          controller: _searchController,
-                          decoration: const InputDecoration(
-                            hintText: 'Search name, roll number or email',
-                            prefixIcon: Icon(Icons.search),
-                          ),
-                          onChanged: (v) => setState(() => _query = v),
-                        ),
-                        const SizedBox(height: 12),
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: [
-                              _filterDropdown<String>(
-                                hint: 'All courses',
-                                value: _courseFilter,
-                                items: _courses.map(
-                                  (c) => DropdownMenuItem<String>(
-                                    value: c['id'] as String,
-                                    child: Text(c['name'] as String),
-                                  ),
-                                ),
-                                onChanged: (v) => setState(() {
-                                  _courseFilter = v;
-                                  _divisionFilter = null;
-                                }),
-                              ),
-                              const SizedBox(width: 8),
-                              _filterDropdown<String>(
-                                hint: 'All divisions',
-                                value: _divisionFilter,
-                                items: _divisions
-                                    .where(
-                                      (d) =>
-                                          _courseFilter == null ||
-                                          d['course_id'] == _courseFilter,
-                                    )
-                                    .map(
-                                      (d) => DropdownMenuItem<String>(
-                                        value: d['id'] as String,
-                                        child: Text(
-                                          '${_courseName(d['course_id'] as String)} – Div ${d['name']}',
-                                        ),
-                                      ),
-                                    ),
-                                onChanged: (v) =>
-                                    setState(() => _divisionFilter = v),
-                              ),
-                              const SizedBox(width: 8),
-                              _filterDropdown<int>(
-                                hint: 'All semesters',
-                                value: _semesterFilter,
-                                items: [1, 2, 3, 4, 5, 6].map(
-                                  (n) => DropdownMenuItem(
-                                    value: n,
-                                    child: Text('Semester $n'),
-                                  ),
-                                ),
-                                onChanged: (v) =>
-                                    setState(() => _semesterFilter = v),
-                              ),
-                            ],
+                    const SizedBox(height: 8),
+                    if (rows.isEmpty)
+                      AppTheme.card(
+                        child: const Center(
+                          child: Padding(
+                            padding: EdgeInsets.all(24),
+                            child: Text(
+                              'No students match the current filters.',
+                              style: TextStyle(color: AppTheme.textSecondary),
+                            ),
                           ),
                         ),
-                        const SizedBox(height: 12),
-                        Row(
-                          children: [
-                            Text(
-                              '${rows.length} student(s)',
-                              style: Theme.of(context).textTheme.titleMedium,
+                      )
+                    else
+                      for (final row in rows)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: _StudentTile(
+                            row: row,
+                            courseName: _courseName(row['course_id'] as String),
+                            divisionName: _divisionName(
+                              row['division_id'] as String,
                             ),
-                            const Spacer(),
-                            if (_canEdit) ...[
-                              TextButton.icon(
-                                onPressed: _exportCsv,
-                                icon: const Icon(Icons.download_outlined),
-                                label: const Text('Export CSV'),
-                              ),
-                              TextButton.icon(
-                                onPressed: _importCsv,
-                                icon: const Icon(Icons.upload_outlined),
-                                label: const Text('Import CSV'),
-                              ),
-                              TextButton.icon(
-                                onPressed: _promote,
-                                icon: const Icon(Icons.trending_up_outlined),
-                                label: const Text('Promote'),
-                              ),
-                            ],
-                            TextButton(
-                              onPressed: () => setState(
-                                () => _showArchived = !_showArchived,
-                              ),
-                              child: Text(
-                                _showArchived ? 'Hide archived' : 'Show archived',
-                              ),
+                            attendancePct: StudentService.attendancePercent(
+                              row['id'] as String,
+                              _attendance,
                             ),
-                          ],
+                            canEdit: _canEdit,
+                            onTap: () => _showDetails(row),
+                            onEdit: () => _openForm(existing: row),
+                            onTransfer: () => _transfer(row),
+                            onArchive: () => _archive(row),
+                            onRestore: () => _restore(row),
+                            onIdCard: () => _downloadIdCard(row),
+                          ),
                         ),
-                        const SizedBox(height: 8),
-                        if (rows.isEmpty)
-                          AppTheme.card(
-                            child: const Center(
-                              child: Padding(
-                                padding: EdgeInsets.all(24),
-                                child: Text(
-                                  'No students match the current filters.',
-                                  style: TextStyle(
-                                    color: AppTheme.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          for (final row in rows)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: _StudentTile(
-                                row: row,
-                                courseName: _courseName(row['course_id'] as String),
-                                divisionName: _divisionName(
-                                  row['division_id'] as String,
-                                ),
-                                attendancePct: StudentService.attendancePercent(
-                                  row['id'] as String,
-                                  _attendance,
-                                ),
-                                canEdit: _canEdit,
-                                onTap: () => _showDetails(row),
-                                onEdit: () => _openForm(existing: row),
-                                onTransfer: () => _transfer(row),
-                                onArchive: () => _archive(row),
-                                onRestore: () => _restore(row),
-                                onIdCard: () => _downloadIdCard(row),
-                              ),
-                            ),
-                      ],
-                    ),
-                  ),
+                  ],
                 ),
+              ),
+            ),
     );
   }
 
@@ -742,8 +857,8 @@ class _StudentTile extends StatelessWidget {
     final statusColor = archived
         ? AppTheme.textSecondary
         : status == 'enrolled'
-            ? AppTheme.success
-            : AppTheme.warning;
+        ? AppTheme.success
+        : AppTheme.warning;
     return AppTheme.card(
       child: InkWell(
         onTap: onTap,
@@ -802,10 +917,7 @@ class _StudentTile extends StatelessWidget {
                     onPressed: onTransfer,
                     child: const Text('Transfer'),
                   ),
-                  TextButton(
-                    onPressed: onIdCard,
-                    child: const Text('ID card'),
-                  ),
+                  TextButton(onPressed: onIdCard, child: const Text('ID card')),
                   TextButton(
                     onPressed: onArchive,
                     child: const Text(
@@ -815,7 +927,10 @@ class _StudentTile extends StatelessWidget {
                   ),
                 ],
                 if (canEdit && archived)
-                  TextButton(onPressed: onRestore, child: const Text('Restore')),
+                  TextButton(
+                    onPressed: onRestore,
+                    child: const Text('Restore'),
+                  ),
               ],
             ),
           ],
@@ -892,10 +1007,25 @@ class _StudentFormDialogState extends State<_StudentFormDialog> {
       text: e?['admission_date'] as String? ?? '',
     );
     _password = TextEditingController();
-    _courseId = e?['course_id'] as String?;
-    _divisionId = e?['division_id'] as String?;
-    _semester = e?['semester_number'] as int? ?? 3;
-    _gender = e?['gender'] as String?;
+    // Only keep ids that exist in the option lists, otherwise the
+    // dropdowns throw on an initial value with no matching item.
+    final courseId = e?['course_id'] as String?;
+    _courseId = widget.courses.any((c) => c['id'] == courseId)
+        ? courseId
+        : null;
+    final divisionId = e?['division_id'] as String?;
+    _divisionId =
+        widget.divisions.any(
+          (d) => d['id'] == divisionId && d['course_id'] == _courseId,
+        )
+        ? divisionId
+        : null;
+    final semester = e?['semester_number'] as int? ?? 3;
+    _semester = semester >= 1 && semester <= 6 ? semester : 3;
+    final gender = e?['gender'] as String?;
+    _gender = const ['male', 'female', 'other'].contains(gender)
+        ? gender
+        : null;
   }
 
   @override
@@ -929,12 +1059,18 @@ class _StudentFormDialogState extends State<_StudentFormDialog> {
   void _showGuidance(Map<String, dynamic> created) {
     final guidance = created['credential_guidance'] as String?;
     if (guidance == null || !mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(guidance)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(guidance)));
   }
 
   Future<void> _save() async {
+    if (!AuthService.canWrite(_user.role, AppModule.students)) {
+      setState(
+        () => _saveError =
+            'You do not have permission to change student records.',
+      );
+      return;
+    }
     if (!_formKey.currentState!.validate()) return;
     if (_courseId == null || _divisionId == null) {
       setState(() => _saveError = 'Select a course and division.');
@@ -967,7 +1103,9 @@ class _StudentFormDialogState extends State<_StudentFormDialog> {
           emergencyContactPhone: _emergencyPhone.text.isEmpty
               ? null
               : _emergencyPhone.text,
-          admissionDate: _admissionDate.text.isEmpty ? null : _admissionDate.text,
+          admissionDate: _admissionDate.text.isEmpty
+              ? null
+              : _admissionDate.text,
           password: _password.text.isEmpty ? null : _password.text,
         );
         _showGuidance(created);
@@ -1049,12 +1187,13 @@ class _StudentFormDialogState extends State<_StudentFormDialog> {
                   if (isNew && _courseId != null)
                     TextButton(
                       onPressed: () {
-                        final course = widget.courses.firstWhere(
-                          (c) => c['id'] == _courseId,
-                        );
+                        final matches = widget.courses
+                            .where((c) => c['id'] == _courseId)
+                            .toList();
+                        if (matches.isEmpty) return;
                         setState(() {
                           _roll.text = StudentService.nextRollNumber(
-                            course['code'] as String,
+                            matches.first['code'] as String? ?? '',
                             DateTime.now().year,
                             widget.existingRolls,
                           );
@@ -1065,46 +1204,76 @@ class _StudentFormDialogState extends State<_StudentFormDialog> {
                 ],
               ),
               const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: _courseId,
-                decoration: const InputDecoration(labelText: 'Course *'),
-                items: widget.courses
-                    .map(
-                      (c) => DropdownMenuItem<String>(
-                        value: c['id'] as String,
-                        child: Text(c['name'] as String),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (v) => setState(() {
-                  _courseId = v;
-                  _divisionId = null;
-                }),
-                validator: (v) => v == null ? 'Required' : null,
-              ),
+              if (widget.courses.isEmpty)
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'No courses available — add courses first.',
+                    style: TextStyle(color: AppTheme.error),
+                  ),
+                )
+              else
+                DropdownButtonFormField<String>(
+                  initialValue: _courseId,
+                  decoration: const InputDecoration(labelText: 'Course *'),
+                  items: widget.courses
+                      .map(
+                        (c) => DropdownMenuItem<String>(
+                          value: c['id'] as String,
+                          child: Text(c['name'] as String),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) => setState(() {
+                    _courseId = v;
+                    _divisionId = null;
+                  }),
+                  validator: (v) => v == null ? 'Required' : null,
+                ),
               const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                key: ValueKey(_courseId),
-                initialValue: _divisionId,
-                decoration: const InputDecoration(labelText: 'Division *'),
-                items: divisionsForCourse
-                    .map(
-                      (d) => DropdownMenuItem<String>(
-                        value: d['id'] as String,
-                        child: Text('Division ${d['name']}'),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (v) => setState(() => _divisionId = v),
-                validator: (v) => v == null ? 'Required' : null,
-              ),
+              if (_courseId == null)
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Select a course first to choose a division.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  ),
+                )
+              else if (divisionsForCourse.isEmpty)
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'No divisions available for this course — '
+                    'add divisions first.',
+                    style: TextStyle(color: AppTheme.error),
+                  ),
+                )
+              else
+                DropdownButtonFormField<String>(
+                  key: ValueKey(_courseId),
+                  initialValue: _divisionId,
+                  decoration: const InputDecoration(labelText: 'Division *'),
+                  items: divisionsForCourse
+                      .map(
+                        (d) => DropdownMenuItem<String>(
+                          value: d['id'] as String,
+                          child: Text('Division ${d['name']}'),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) => setState(() => _divisionId = v),
+                  validator: (v) => v == null ? 'Required' : null,
+                ),
               const SizedBox(height: 12),
               DropdownButtonFormField<int>(
                 initialValue: _semester,
                 decoration: const InputDecoration(labelText: 'Semester'),
                 items: [1, 2, 3, 4, 5, 6]
                     .map(
-                      (n) => DropdownMenuItem(value: n, child: Text('Semester $n')),
+                      (n) => DropdownMenuItem(
+                        value: n,
+                        child: Text('Semester $n'),
+                      ),
                     )
                     .toList(),
                 onChanged: (v) => setState(() => _semester = v ?? 3),
@@ -1194,7 +1363,10 @@ class _StudentFormDialogState extends State<_StudentFormDialog> {
               ],
               if (_saveError != null) ...[
                 const SizedBox(height: 12),
-                Text(_saveError!, style: const TextStyle(color: AppTheme.error)),
+                Text(
+                  _saveError!,
+                  style: const TextStyle(color: AppTheme.error),
+                ),
               ],
             ],
           ),
@@ -1206,7 +1378,12 @@ class _StudentFormDialogState extends State<_StudentFormDialog> {
           child: const Text('Cancel'),
         ),
         ElevatedButton(
-          onPressed: _saving ? null : _save,
+          onPressed:
+              _saving ||
+                  widget.courses.isEmpty ||
+                  !AuthService.canWrite(_user.role, AppModule.students)
+              ? null
+              : _save,
           child: _saving
               ? const SizedBox(
                   width: 18,

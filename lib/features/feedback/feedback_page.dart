@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
+import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../services/feedback_service.dart';
 import '../../widgets/app_shell.dart';
@@ -51,15 +52,22 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
 
   User? get _user => ref.watch(currentUserProvider);
 
+  /// Staff view reports only; creating/deleting forms is reserved
+  /// for principal/administrator. Students submit; parents have no
+  /// access to this module.
   bool get _isStaff {
     final role = _user?.role;
-    return role == AppRole.teacher ||
-        role == AppRole.hod ||
-        role == AppRole.principal ||
-        role == AppRole.administrator;
+    return role != null && AuthService.isStaff(role);
+  }
+
+  bool get _canManageForms {
+    final role = _user?.role;
+    return role != null && AuthService.canManage(role);
   }
 
   bool get _isStudent => _user?.role == AppRole.student;
+
+  bool get _isParent => _user?.role == AppRole.parent;
 
   @override
   void initState() {
@@ -95,9 +103,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
       };
       String? myStudentId;
       if (_isStudent) {
-        final mine = students
-            .where((s) => s['user_id'] == user.id)
-            .toList();
+        final mine = students.where((s) => s['user_id'] == user.id).toList();
         myStudentId = mine.isEmpty ? null : mine.first['id'] as String;
       }
       final submitted = <String, bool>{};
@@ -125,8 +131,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                 userNames[t['user_id'] as String] ?? t['employee_id'] as String,
         };
         _subjectCourseIds = {
-          for (final s in subjects)
-            s['id'] as String: s['course_id'] as String,
+          for (final s in subjects) s['id'] as String: s['course_id'] as String,
         };
         _courseDeptIds = {
           for (final c in courses)
@@ -163,8 +168,12 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
         return false;
       }
       if (_filter == 'All') return true;
-      if (_filter == 'Open') return FeedbackService.isOpenNow(f, DateTime.now());
-      if (_filter == 'Closed') return !FeedbackService.isOpenNow(f, DateTime.now());
+      if (_filter == 'Open') {
+        return FeedbackService.isOpenNow(f, DateTime.now());
+      }
+      if (_filter == 'Closed') {
+        return !FeedbackService.isOpenNow(f, DateTime.now());
+      }
       if (_filter == 'Submitted') return _submitted[f['id'] as String] == true;
       if (_filter == 'Not submitted') {
         return _submitted[f['id'] as String] != true;
@@ -242,7 +251,13 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
 
   Future<void> _showCreateDialog() async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_canManageForms) {
+      _snack(
+        'Only principal or administrator can create feedback forms.',
+        isError: true,
+      );
+      return;
+    }
     final titleController = TextEditingController();
     final descController = TextEditingController();
     final formKey = GlobalKey<FormState>();
@@ -255,17 +270,29 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
     String? academicYearId = _academicYears.isEmpty
         ? null
         : (_academicYears
-                .where((y) => y['is_current'] == true)
-                .toList()
-                .firstOrNull ??
-            _academicYears.first)['id'] as String;
+                      .where((y) => y['is_current'] == true)
+                      .toList()
+                      .firstOrNull ??
+                  _academicYears.first)['id']
+              as String;
     DateTime? opensAt = DateTime.now();
     DateTime? closesAt = DateTime.now().add(const Duration(days: 14));
     var isAnonymous = true;
     final questions = <Map<String, String>>[
-      {'question_text': 'The teacher explains concepts clearly.', 'question_type': 'rating'},
-      {'question_text': 'The teacher is punctual and completes the syllabus on time.', 'question_type': 'rating'},
-      {'question_text': 'Any suggestions to improve the teaching of this subject?', 'question_type': 'text'},
+      {
+        'question_text': 'The teacher explains concepts clearly.',
+        'question_type': 'rating',
+      },
+      {
+        'question_text':
+            'The teacher is punctual and completes the syllabus on time.',
+        'question_type': 'rating',
+      },
+      {
+        'question_text':
+            'Any suggestions to improve the teaching of this subject?',
+        'question_type': 'text',
+      },
     ];
     var saving = false;
 
@@ -300,39 +327,56 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                   const SizedBox(height: 12),
                   TextFormField(
                     controller: descController,
-                    decoration: const InputDecoration(
-                      labelText: 'Description',
-                    ),
+                    decoration: const InputDecoration(labelText: 'Description'),
                     maxLines: 2,
                   ),
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: teacherId,
-                    decoration: const InputDecoration(
-                      labelText: 'Teacher being reviewed',
+                  if (_teachers.isEmpty)
+                    const Text(
+                      'No teachers exist yet — add a teacher before creating a feedback form.',
+                      style: TextStyle(color: AppTheme.warning),
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: teacherId,
+                      decoration: const InputDecoration(
+                        labelText: 'Teacher being reviewed',
+                      ),
+                      items: [
+                        for (final t in _teachers)
+                          DropdownMenuItem(
+                            value: t['id'] as String,
+                            child: Text(_teacherNames[t['id'] as String] ?? ''),
+                          ),
+                      ],
+                      onChanged: (v) => setDialogState(() => teacherId = v),
                     ),
-                    items: [
-                      for (final t in _teachers)
-                        DropdownMenuItem(
-                          value: t['id'] as String,
-                          child: Text(_teacherNames[t['id'] as String] ?? ''),
-                        ),
-                    ],
-                    onChanged: (v) => setDialogState(() => teacherId = v),
-                  ),
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: subjectId,
-                    decoration: const InputDecoration(labelText: 'Subject'),
-                    items: [
-                      for (final s in _subjects)
-                        DropdownMenuItem(
-                          value: s['id'] as String,
-                          child: Text(s['name'] as String),
-                        ),
-                    ],
-                    onChanged: (v) => setDialogState(() => subjectId = v),
-                  ),
+                  if (_subjects.isEmpty)
+                    const Text(
+                      'No subjects exist yet — add a subject before creating a feedback form.',
+                      style: TextStyle(color: AppTheme.warning),
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: subjectId,
+                      decoration: const InputDecoration(labelText: 'Subject'),
+                      items: [
+                        for (final s in _subjects)
+                          DropdownMenuItem(
+                            value: s['id'] as String,
+                            child: Text(s['name'] as String),
+                          ),
+                      ],
+                      onChanged: (v) => setDialogState(() => subjectId = v),
+                    ),
+                  if (_academicYears.isEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Text(
+                      'No academic year exists yet — add one before creating a feedback form.',
+                      style: TextStyle(color: AppTheme.warning),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
@@ -342,7 +386,9 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                     ),
                     trailing: TextButton(
                       onPressed: () async {
-                        final picked = await pickDate(opensAt ?? DateTime.now());
+                        final picked = await pickDate(
+                          opensAt ?? DateTime.now(),
+                        );
                         if (picked != null) {
                           setDialogState(() => opensAt = picked);
                         }
@@ -412,8 +458,8 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                               ),
                             ],
                             onChanged: (v) => setDialogState(
-                              () => questions[i]['question_type'] =
-                                  v ?? 'rating',
+                              () =>
+                                  questions[i]['question_type'] = v ?? 'rating',
                             ),
                           ),
                           IconButton(
@@ -463,6 +509,21 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                         _snack('Add at least one question.', isError: true);
                         return;
                       }
+                      if (questions.any(
+                        (q) => (q['question_text'] ?? '').trim().isEmpty,
+                      )) {
+                        _snack('Every question needs text.', isError: true);
+                        return;
+                      }
+                      if (opensAt != null &&
+                          closesAt != null &&
+                          closesAt!.isBefore(opensAt!)) {
+                        _snack(
+                          'The closing date cannot be before the opening date.',
+                          isError: true,
+                        );
+                        return;
+                      }
                       setDialogState(() => saving = true);
                       try {
                         await _service.createForm(
@@ -480,8 +541,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                         if (context.mounted) Navigator.of(context).pop(true);
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
-                        _snack('Could not create the form: $e',
-                            isError: true);
+                        _snack('Could not create the form: $e', isError: true);
                       }
                     },
               child: saving
@@ -509,7 +569,10 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
   Future<void> _showSubmitDialog(Map<String, dynamic> form) async {
     final user = _user;
     final studentId = _myStudentId;
-    if (user == null || studentId == null) return;
+    if (user == null || !_isStudent || studentId == null) {
+      _snack('Only students can submit feedback.', isError: true);
+      return;
+    }
     List<Map<String, dynamic>> questions;
     try {
       questions = await _service.questionsFor(form['id'] as String);
@@ -522,10 +585,11 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
       return;
     }
     if (!mounted) return;
-    final ratings = <String, int?>{for (final q in questions) q['id'] as String: null};
+    final ratings = <String, int?>{
+      for (final q in questions) q['id'] as String: null,
+    };
     final texts = <String, TextEditingController>{
-      for (final q in questions)
-        q['id'] as String: TextEditingController(),
+      for (final q in questions) q['id'] as String: TextEditingController(),
     };
     var saving = false;
     final alreadySubmitted = _submitted[form['id'] as String] == true;
@@ -623,9 +687,7 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                           }
                           answers[id] = {'rating': ratings[id]};
                         } else {
-                          answers[id] = {
-                            'text': texts[id]!.text,
-                          };
+                          answers[id] = {'text': texts[id]!.text};
                         }
                       }
                       setDialogState(() => saving = true);
@@ -660,7 +722,10 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
 
   Future<void> _showReportDialog(Map<String, dynamic> form) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_isStaff) {
+      _snack('Feedback reports are for staff only.', isError: true);
+      return;
+    }
     List<Map<String, dynamic>> questions;
     List<Map<String, dynamic>> responses;
     try {
@@ -728,36 +793,35 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
           TextButton(
             onPressed: () async {
               Navigator.of(context).pop();
-              final csv = FeedbackService.reportCsv(
-                form: form,
-                report: report,
-              );
+              final csv = FeedbackService.reportCsv(form: form, report: report);
               await _saveTextFile('feedback-report-${form['id']}.csv', csv);
             },
             child: const Text('Export report (CSV)'),
           ),
-          TextButton(
-            onPressed: () async {
-              final confirmed = await _confirm(
-                'Delete form?',
-                'This deletes the form, its questions and all responses. This cannot be undone.',
-              );
-              if (!confirmed) return;
-              if (!context.mounted) return;
-              Navigator.of(context).pop();
-              try {
-                await _service.deleteForm(form, user);
-                _snack('Form deleted.');
-                await _load();
-              } on Exception catch (e) {
-                _snack('Could not delete: $e', isError: true);
-              }
-            },
-            child: const Text(
-              'Delete',
-              style: TextStyle(color: AppTheme.error),
+          if (_canManageForms)
+            TextButton(
+              onPressed: () async {
+                if (!_canManageForms) return;
+                final confirmed = await _confirm(
+                  'Delete form?',
+                  'This deletes the form, its questions and all responses. This cannot be undone.',
+                );
+                if (!confirmed) return;
+                if (!context.mounted) return;
+                Navigator.of(context).pop();
+                try {
+                  await _service.deleteForm(form, user);
+                  _snack('Form deleted.');
+                  await _load();
+                } on Exception catch (e) {
+                  _snack('Could not delete: $e', isError: true);
+                }
+              },
+              child: const Text(
+                'Delete',
+                style: TextStyle(color: AppTheme.error),
+              ),
             ),
-          ),
           TextButton(
             onPressed: () => Navigator.of(context).pop(),
             child: const Text('Close'),
@@ -773,13 +837,28 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (_isParent) {
+      return const AppShell(
+        title: 'Feedback',
+        body: Center(
+          child: Padding(
+            padding: AppTheme.pagePadding,
+            child: Text(
+              'Feedback is not available for parent accounts.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: AppTheme.textSecondary),
+            ),
+          ),
+        ),
+      );
+    }
     final tabs = <Tab>[
       const Tab(text: 'Forms'),
       if (_isStaff) const Tab(text: 'Faculty Report'),
     ];
     return AppShell(
       title: 'Feedback',
-      floatingActionButton: _isStaff
+      floatingActionButton: _canManageForms
           ? FloatingActionButton(
               onPressed: _showCreateDialog,
               tooltip: 'New feedback form',
@@ -890,9 +969,11 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                         final submitted = _submitted[f['id'] as String] == true;
                         return AppTheme.card(
                           child: InkWell(
-                            onTap: () => _isStudent
-                                ? _showSubmitDialog(f)
-                                : _showReportDialog(f),
+                            onTap: _isStudent
+                                ? () => _showSubmitDialog(f)
+                                : _isStaff
+                                ? () => _showReportDialog(f)
+                                : null,
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
@@ -901,9 +982,9 @@ class _FeedbackPageState extends ConsumerState<FeedbackPage> {
                                     Expanded(
                                       child: Text(
                                         f['title'] as String? ?? '',
-                                        style: Theme.of(
-                                          context,
-                                        ).textTheme.titleMedium,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleMedium,
                                       ),
                                     ),
                                     AppTheme.statusChip(
@@ -1024,9 +1105,7 @@ class _FacultyReportTabState extends State<_FacultyReportTab> {
       if (!mounted) return;
       setState(() {
         _teachers = teachers;
-        _teacherId = teachers.isEmpty
-            ? null
-            : teachers.first['id'] as String;
+        _teacherId = teachers.isEmpty ? null : teachers.first['id'] as String;
         _loading = false;
       });
       await _loadReport();
@@ -1049,12 +1128,8 @@ class _FacultyReportTabState extends State<_FacultyReportTab> {
       final allResponses = <Map<String, dynamic>>[];
       final formIds = <String>{};
       for (final f in forms) {
-        final questions = await widget.service.questionsFor(
-          f['id'] as String,
-        );
-        final responses = await widget.service.responsesFor(
-          f['id'] as String,
-        );
+        final questions = await widget.service.questionsFor(f['id'] as String);
+        final responses = await widget.service.responsesFor(f['id'] as String);
         reports[f['id'] as String] = FeedbackService.formReport(
           questions: questions,
           responses: responses,
@@ -1095,6 +1170,18 @@ class _FacultyReportTabState extends State<_FacultyReportTab> {
   Widget build(BuildContext context) {
     if (_loading && _teachers.isEmpty) {
       return const Center(child: CircularProgressIndicator());
+    }
+    if (_teachers.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: AppTheme.pagePadding,
+          child: Text(
+            'No teachers exist yet, so there is no faculty report to show.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: AppTheme.textSecondary),
+          ),
+        ),
+      );
     }
     return Padding(
       padding: AppTheme.pagePadding,
@@ -1145,9 +1232,7 @@ class _FacultyReportTabState extends State<_FacultyReportTab> {
                         ),
                         Text(
                           '$_respondents respondent(s) across ${_forms.length} form(s).',
-                          style: const TextStyle(
-                            color: AppTheme.textSecondary,
-                          ),
+                          style: const TextStyle(color: AppTheme.textSecondary),
                         ),
                       ],
                     ),

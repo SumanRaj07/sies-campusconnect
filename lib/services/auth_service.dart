@@ -94,10 +94,10 @@ class AuthService extends ChangeNotifier {
       row ??= email == null
           ? null
           : await sb.Supabase.instance.client
-              .from('users')
-              .select()
-              .eq('email', email.toLowerCase())
-              .maybeSingle();
+                .from('users')
+                .select()
+                .eq('email', email.toLowerCase())
+                .maybeSingle();
       if (row != null) {
         final user = User.fromJson(Map<String, dynamic>.from(row));
         if (user.isActive) _currentUser = user;
@@ -131,8 +131,10 @@ class AuthService extends ChangeNotifier {
 
   Future<String?> _loginSupabase(String email, String password) async {
     try {
-      final res = await sb.Supabase.instance.client.auth
-          .signInWithPassword(email: email, password: password);
+      final res = await sb.Supabase.instance.client.auth.signInWithPassword(
+        email: email,
+        password: password,
+      );
       final authUser = res.user;
       if (authUser == null) {
         await _recordLoginAttempt(email, false, 'Invalid credentials');
@@ -161,9 +163,7 @@ class AuthService extends ChangeNotifier {
   Future<String?> _loginDemo(String email, String password) async {
     final users = await _readDemoUsers();
     final entry = users.values.cast<Map<String, dynamic>?>().firstWhere(
-      (e) =>
-          e != null &&
-          (e['user'] as Map)['email'] == email,
+      (e) => e != null && (e['user'] as Map)['email'] == email,
       orElse: () => null,
     );
     if (entry == null) {
@@ -171,9 +171,7 @@ class AuthService extends ChangeNotifier {
       await _registerFailedAttempt(email);
       return 'Invalid email or password.';
     }
-    final user = User.fromJson(
-      Map<String, dynamic>.from(entry['user'] as Map),
-    );
+    final user = User.fromJson(Map<String, dynamic>.from(entry['user'] as Map));
     if (!user.isActive) {
       await _recordLoginAttempt(email, false, 'Account deactivated');
       return 'Your account is deactivated. Contact the administrator.';
@@ -306,9 +304,7 @@ class AuthService extends ChangeNotifier {
     if (users.containsKey(profileId)) {
       return 'This account already has login credentials.';
     }
-    if (users.values.any(
-      (e) => (e['user'] as Map)['email'] == cleanEmail,
-    )) {
+    if (users.values.any((e) => (e['user'] as Map)['email'] == cleanEmail)) {
       return 'An account with this email already has login credentials.';
     }
     // Build the stored user record from the profile row so the name and
@@ -685,6 +681,73 @@ class AuthService extends ChangeNotifier {
     return accessLevel(role, module) != AccessLevel.deny;
   }
 
+  /// True for college staff: principal, administrator, HOD, teacher.
+  /// Students and parents are never staff.
+  static bool isStaff(AppRole role) {
+    return role == AppRole.principal ||
+        role == AppRole.administrator ||
+        role == AppRole.hod ||
+        role == AppRole.teacher;
+  }
+
+  /// True for the two roles that manage everything: principal and
+  /// administrator. They may perform every write action in every module.
+  static bool canManage(AppRole role) {
+    return role == AppRole.principal || role == AppRole.administrator;
+  }
+
+  /// Write-access matrix: may [role] perform write actions in [module]?
+  ///
+  /// This is the coarse gate for showing create / edit / delete / approve
+  /// actions. Finer rules stay in the pages and services:
+  /// * Notices and logbook: `true` means "may create their own entries";
+  ///   editing or deleting someone else's entry additionally requires
+  ///   ownership or [canManage].
+  /// * Assignments and examinations: staff create and grade, students
+  ///   submit and attempt — both sides count as write here, so pages
+  ///   must still pick the right action per role.
+  /// * Leave: staff apply and HOD/principal/admin approve; students
+  ///   apply; parents are view-only.
+  /// * Feedback: students submit; staff only view reports.
+  static bool canWrite(AppRole role, AppModule module) {
+    if (canManage(role)) return true;
+    switch (role) {
+      case AppRole.principal:
+      case AppRole.administrator:
+        return true; // handled by canManage above
+      case AppRole.hod:
+        // HOD manages their department end to end. Logbook is view-only
+        // (teachers write their own), feedback is view-only, and
+        // dashboards/notifications have no HOD write action.
+        return module != AppModule.dashboards &&
+            module != AppModule.notifications &&
+            module != AppModule.feedback &&
+            module != AppModule.logbook;
+      case AppRole.teacher:
+        return switch (module) {
+          AppModule.attendance ||
+          AppModule.assignments ||
+          AppModule.syllabus ||
+          AppModule.notes ||
+          AppModule.notices ||
+          AppModule.examinations ||
+          AppModule.logbook ||
+          AppModule.leave => true,
+          _ => false,
+        };
+      case AppRole.student:
+        return switch (module) {
+          AppModule.assignments ||
+          AppModule.examinations ||
+          AppModule.feedback ||
+          AppModule.leave => true,
+          _ => false,
+        };
+      case AppRole.parent:
+        return false;
+    }
+  }
+
   /// True when the role only ever sees its own department's data.
   static bool isDepartmentScoped(AppRole role) {
     return role == AppRole.hod || role == AppRole.teacher;
@@ -706,9 +769,7 @@ class AuthService extends ChangeNotifier {
         return null;
       }
     }
-    final rows = DemoSeed.parents().where(
-      (p) => p['student_id'] == studentId,
-    );
+    final rows = DemoSeed.parents().where((p) => p['student_id'] == studentId);
     if (rows.isEmpty) return null;
     return Parent.fromJson(rows.first);
   }

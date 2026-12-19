@@ -122,15 +122,20 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
     try {
       final completion = <String, double>{};
       for (final subject in _subjects) {
-        completion[subject['id'] as String] =
-            await _service.completionForSubject(subject['id'] as String);
+        completion[subject['id'] as String] = await _service
+            .completionForSubject(subject['id'] as String);
       }
       var teacherCompletion = <String, double>{};
       final role = _user?.role;
       if (role == AppRole.principal ||
           role == AppRole.administrator ||
           role == AppRole.hod) {
-        for (final teacher in _teachers) {
+        final reportTeachers = role == AppRole.hod
+            ? _teachers
+                  .where((t) => t['department_id'] == _user?.departmentId)
+                  .toList()
+            : _teachers;
+        for (final teacher in reportTeachers) {
           teacherCompletion[teacher['id'] as String] =
               await _completionForTeacher(teacher['id'] as String);
         }
@@ -225,14 +230,18 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
   List<Map<String, dynamic>> get _filteredSubjects {
     var rows = _subjects;
     final role = _user?.role;
-    if (role == AppRole.student && _myStudent != null) {
+    if (role == AppRole.student) {
+      // No linked student record -> no subjects, never all subjects.
+      if (_myStudent == null) return [];
       rows = rows
           .where((s) => s['course_id'] == _myStudent!['course_id'])
           .toList();
-    } else if ((role == AppRole.hod || role == AppRole.teacher) &&
-        _deptId != null) {
+    } else if (role == AppRole.hod || role == AppRole.teacher) {
+      // Pinned to their own department; the filter cannot widen it.
+      final deptId = _user?.departmentId;
+      if (deptId == null) return [];
       final deptCourseIds = _courses
-          .where((c) => c['department_id'] == _deptId)
+          .where((c) => c['department_id'] == deptId)
           .map((c) => c['id'] as String)
           .toSet();
       rows = rows.where((s) => deptCourseIds.contains(s['course_id'])).toList();
@@ -258,27 +267,36 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
     return rows;
   }
 
+  /// Add/delete units and topics: principal, administrator, HOD.
+  /// Teachers only update progress; students are view-only.
   bool get _canEditStructure {
     final role = _user?.role;
-    return role == AppRole.principal ||
-        role == AppRole.administrator ||
-        role == AppRole.hod ||
-        role == AppRole.teacher;
+    return role != null && (AuthService.canManage(role) || role == AppRole.hod);
   }
 
-  bool get _canAssign {
+  /// Assign a subject to a teacher: principal, administrator, HOD.
+  bool get _canAssign => _canEditStructure;
+
+  /// Record topic progress (principal, administrator, HOD, teacher).
+  bool get _canMarkProgress {
     final role = _user?.role;
-    return role == AppRole.principal ||
-        role == AppRole.administrator ||
-        role == AppRole.hod;
+    return role != null && AuthService.canWrite(role, AppModule.syllabus);
+  }
+
+  Widget _dropdownHint(String message) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Text(
+        message,
+        style: const TextStyle(color: AppTheme.textSecondary),
+      ),
+    );
   }
 
   /// Divisions this subject is taught in for the current teacher (or
   /// all divisions of the subject's course for HOD / Principal).
   List<Map<String, dynamic>> _statusDivisions(String subjectId) {
-    final subject = _subjects
-        .where((s) => s['id'] == subjectId)
-        .firstOrNull;
+    final subject = _subjects.where((s) => s['id'] == subjectId).firstOrNull;
     if (subject == null) return [];
     final courseDivisions = _divisions
         .where((d) => d['course_id'] == subject['course_id'])
@@ -292,9 +310,7 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
           )
           .map((a) => a['division_id'] as String)
           .toSet();
-      return courseDivisions
-          .where((d) => assigned.contains(d['id']))
-          .toList();
+      return courseDivisions.where((d) => assigned.contains(d['id'])).toList();
     }
     return courseDivisions;
   }
@@ -349,6 +365,13 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
   Future<void> _addUnit(String subjectId) async {
     final user = _user;
     if (user == null) return;
+    if (!_canEditStructure) {
+      _showMessage(
+        'Only the HOD, Principal or Administrator can add units.',
+        isError: true,
+      );
+      return;
+    }
     final titleController = TextEditingController();
     final formKey = GlobalKey<FormState>();
     final nextNumber = _units.length + 1;
@@ -402,11 +425,17 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
   Future<void> _addTopic(String unitId, String subjectId) async {
     final user = _user;
     if (user == null) return;
+    if (!_canEditStructure) {
+      _showMessage(
+        'Only the HOD, Principal or Administrator can add topics.',
+        isError: true,
+      );
+      return;
+    }
     final titleController = TextEditingController();
     final hoursController = TextEditingController(text: '1');
     final formKey = GlobalKey<FormState>();
-    final nextNumber =
-        _topics.where((t) => t['unit_id'] == unitId).length + 1;
+    final nextNumber = _topics.where((t) => t['unit_id'] == unitId).length + 1;
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -480,6 +509,13 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
   Future<void> _deleteUnit(String unitId, String subjectId) async {
     final user = _user;
     if (user == null) return;
+    if (!_canEditStructure) {
+      _showMessage(
+        'Only the HOD, Principal or Administrator can delete units.',
+        isError: true,
+      );
+      return;
+    }
     final ok = await _confirm(
       'Delete unit',
       'Delete this unit and all its topics? This cannot be undone.',
@@ -498,6 +534,13 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
   Future<void> _deleteTopic(String topicId, String subjectId) async {
     final user = _user;
     if (user == null) return;
+    if (!_canEditStructure) {
+      _showMessage(
+        'Only the HOD, Principal or Administrator can delete topics.',
+        isError: true,
+      );
+      return;
+    }
     final ok = await _confirm(
       'Delete topic',
       'Delete this topic? This cannot be undone.',
@@ -520,7 +563,26 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
   ) async {
     final user = _user;
     if (user == null) return;
-    final teacherId = _statusTeacherId;
+    if (!_canMarkProgress) {
+      _showMessage(
+        'You do not have permission to update syllabus progress.',
+        isError: true,
+      );
+      return;
+    }
+    var teacherId = _statusTeacherId;
+    if (user.role == AppRole.teacher) {
+      // Teachers record progress only for themselves.
+      teacherId = _myTeacher?['id'] as String?;
+      if (teacherId == null) {
+        _showMessage(
+          'No teacher record is linked to your account, so progress '
+          'cannot be recorded.',
+          isError: true,
+        );
+        return;
+      }
+    }
     final divisionId = _statusDivisionId;
     if (teacherId == null || divisionId == null) {
       _showMessage(
@@ -549,14 +611,31 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
   Future<void> _assignTeacher(String subjectId) async {
     final user = _user;
     if (user == null) return;
+    if (!_canAssign) {
+      _showMessage(
+        'Only the HOD, Principal or Administrator can assign subjects.',
+        isError: true,
+      );
+      return;
+    }
+    if (_currentAcademicYearId().isEmpty) {
+      _showMessage(
+        'No academic year exists yet, so a subject cannot be assigned.',
+        isError: true,
+      );
+      return;
+    }
     String? teacherId;
     String? divisionId;
-    final subject = _subjects
-        .where((s) => s['id'] == subjectId)
-        .firstOrNull;
+    final subject = _subjects.where((s) => s['id'] == subjectId).firstOrNull;
     final divisions = _divisions
         .where((d) => d['course_id'] == subject?['course_id'])
         .toList();
+    final assignableTeachers = user.role == AppRole.hod
+        ? _teachers
+              .where((t) => t['department_id'] == user.departmentId)
+              .toList()
+        : _teachers;
     final formKey = GlobalKey<FormState>();
     final ok = await showDialog<bool>(
       context: context,
@@ -568,35 +647,50 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                DropdownButtonFormField<String>(
-                  initialValue: teacherId,
-                  decoration: const InputDecoration(labelText: 'Teacher'),
-                  items: _teachers
-                      .map(
-                        (t) => DropdownMenuItem(
-                          value: t['id'] as String,
-                          child: Text(_teacherName(t['id'] as String)),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (v) => setDialogState(() => teacherId = v),
-                  validator: (v) => v == null ? 'Select a teacher.' : null,
-                ),
+                if (assignableTeachers.isEmpty)
+                  const Text(
+                    'No teachers found in your scope. A teacher must '
+                    'exist before a subject can be assigned.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  )
+                else
+                  DropdownButtonFormField<String>(
+                    initialValue: teacherId,
+                    decoration: const InputDecoration(labelText: 'Teacher'),
+                    items: assignableTeachers
+                        .map(
+                          (t) => DropdownMenuItem(
+                            value: t['id'] as String,
+                            child: Text(_teacherName(t['id'] as String)),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setDialogState(() => teacherId = v),
+                    validator: (v) => v == null ? 'Select a teacher.' : null,
+                  ),
                 const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  initialValue: divisionId,
-                  decoration: const InputDecoration(labelText: 'Division'),
-                  items: divisions
-                      .map(
-                        (d) => DropdownMenuItem(
-                          value: d['id'] as String,
-                          child: Text(_divisionLabel(d['id'] as String)),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (v) => setDialogState(() => divisionId = v),
-                  validator: (v) => v == null ? 'Select a division.' : null,
-                ),
+                if (divisions.isEmpty)
+                  const Text(
+                    'No divisions found for this subject\'s course. '
+                    'A division must exist before a subject can be '
+                    'assigned.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  )
+                else
+                  DropdownButtonFormField<String>(
+                    initialValue: divisionId,
+                    decoration: const InputDecoration(labelText: 'Division'),
+                    items: divisions
+                        .map(
+                          (d) => DropdownMenuItem(
+                            value: d['id'] as String,
+                            child: Text(_divisionLabel(d['id'] as String)),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setDialogState(() => divisionId = v),
+                    validator: (v) => v == null ? 'Select a division.' : null,
+                  ),
               ],
             ),
           ),
@@ -606,11 +700,13 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
               child: const Text('Cancel'),
             ),
             ElevatedButton(
-              onPressed: () {
-                if (formKey.currentState?.validate() ?? false) {
-                  Navigator.of(context).pop(true);
-                }
-              },
+              onPressed: assignableTeachers.isEmpty || divisions.isEmpty
+                  ? null
+                  : () {
+                      if (formKey.currentState?.validate() ?? false) {
+                        Navigator.of(context).pop(true);
+                      }
+                    },
               child: const Text('Assign'),
             ),
           ],
@@ -710,9 +806,13 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
                   const SizedBox(height: 8),
                   if (_filteredSubjects.isEmpty)
                     AppTheme.card(
-                      child: const Text(
-                        'No subjects match the current filters.',
-                        style: TextStyle(color: AppTheme.textSecondary),
+                      child: Text(
+                        _user?.role == AppRole.student && _myStudent == null
+                            ? 'No student record is linked to this '
+                                  'account yet, so no subjects can be '
+                                  'shown.'
+                            : 'No subjects match the current filters.',
+                        style: const TextStyle(color: AppTheme.textSecondary),
                       ),
                     ),
                   for (final subject in _filteredSubjects)
@@ -724,6 +824,9 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
   }
 
   Widget _filters() {
+    // HODs/teachers are pinned to their own department and students to
+    // their course, so only principal/administrator get a dept filter.
+    final showDeptFilter = _user != null && AuthService.canManage(_user!.role);
     return AppTheme.card(
       child: Column(
         children: [
@@ -737,26 +840,30 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
           const SizedBox(height: 12),
           Row(
             children: [
-              Expanded(
-                child: DropdownButtonFormField<String>(
-                  initialValue: _deptId,
-                  decoration: const InputDecoration(labelText: 'Department'),
-                  items: [
-                    const DropdownMenuItem(
-                      value: null,
-                      child: Text('All departments'),
-                    ),
-                    ..._departments.map(
-                      (d) => DropdownMenuItem(
-                        value: d['id'] as String,
-                        child: Text(d['name'] as String),
+              if (showDeptFilter) ...[
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    initialValue: _departments.any((d) => d['id'] == _deptId)
+                        ? _deptId
+                        : null,
+                    decoration: const InputDecoration(labelText: 'Department'),
+                    items: [
+                      const DropdownMenuItem(
+                        value: null,
+                        child: Text('All departments'),
                       ),
-                    ),
-                  ],
-                  onChanged: (v) => setState(() => _deptId = v),
+                      ..._departments.map(
+                        (d) => DropdownMenuItem(
+                          value: d['id'] as String,
+                          child: Text(d['name'] as String),
+                        ),
+                      ),
+                    ],
+                    onChanged: (v) => setState(() => _deptId = v),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
+                const SizedBox(width: 12),
+              ],
               Expanded(
                 child: DropdownButtonFormField<int>(
                   initialValue: _semesterNumber,
@@ -767,16 +874,15 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
                       child: Text('All semesters'),
                     ),
                     for (var n = 1; n <= 6; n++)
-                      DropdownMenuItem(
-                        value: n,
-                        child: Text('Semester $n'),
-                      ),
+                      DropdownMenuItem(value: n, child: Text('Semester $n')),
                   ],
                   onChanged: (v) => setState(() => _semesterNumber = v),
                 ),
               ),
             ],
           ),
+          if (showDeptFilter && _departments.isEmpty)
+            _dropdownHint('No departments found.'),
         ],
       ),
     );
@@ -875,6 +981,12 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
       final status = _progressStatusFor(t['id'] as String);
       return status == SyllabusTopicStatus.completed;
     }).length;
+    final isTeacher = _user?.role == AppRole.teacher;
+    final progressTeachers = _user?.role == AppRole.hod
+        ? _teachers
+              .where((t) => t['department_id'] == _user?.departmentId)
+              .toList()
+        : _teachers;
     return AppTheme.card(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -900,45 +1012,86 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
             style: const TextStyle(color: AppTheme.textSecondary),
           ),
           const SizedBox(height: 12),
-          if (_canEditStructure) ...[
+          if (_canMarkProgress) ...[
+            if (isTeacher && _myTeacher == null)
+              const Text(
+                'No teacher record is linked to your account, so '
+                'progress cannot be recorded.',
+                style: TextStyle(color: AppTheme.textSecondary),
+              )
+            else if (isTeacher)
+              Text(
+                'Recording progress as '
+                '${_teacherName(_myTeacher!['id'] as String)}',
+                style: const TextStyle(color: AppTheme.textSecondary),
+              ),
+            if (isTeacher) const SizedBox(height: 12),
             Row(
               children: [
-                Expanded(
-                  child: DropdownButtonFormField<String>(
-                    initialValue: _statusTeacherId,
-                    decoration: const InputDecoration(
-                      labelText: 'Teacher (for progress)',
-                    ),
-                    items: _teachers
-                        .map(
-                          (t) => DropdownMenuItem(
-                            value: t['id'] as String,
-                            child: Text(_teacherName(t['id'] as String)),
+                if (!isTeacher) ...[
+                  Expanded(
+                    child: progressTeachers.isEmpty
+                        ? const Text(
+                            'No teachers found in your scope.',
+                            style: TextStyle(color: AppTheme.textSecondary),
+                          )
+                        : DropdownButtonFormField<String>(
+                            initialValue:
+                                progressTeachers.any(
+                                  (t) => t['id'] == _statusTeacherId,
+                                )
+                                ? _statusTeacherId
+                                : null,
+                            decoration: const InputDecoration(
+                              labelText: 'Teacher (for progress)',
+                            ),
+                            items: progressTeachers
+                                .map(
+                                  (t) => DropdownMenuItem(
+                                    value: t['id'] as String,
+                                    child: Text(
+                                      _teacherName(t['id'] as String),
+                                    ),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (v) =>
+                                setState(() => _statusTeacherId = v),
                           ),
-                        )
-                        .toList(),
-                    onChanged: (v) =>
-                        setState(() => _statusTeacherId = v),
                   ),
-                ),
-                const SizedBox(width: 12),
+                  const SizedBox(width: 12),
+                ],
                 Expanded(
-                  child: DropdownButtonFormField<String>(
-                    initialValue: _statusDivisionId,
-                    decoration: const InputDecoration(
-                      labelText: 'Division (for progress)',
-                    ),
-                    items: divisions
-                        .map(
-                          (d) => DropdownMenuItem(
-                            value: d['id'] as String,
-                            child: Text(_divisionLabel(d['id'] as String)),
-                          ),
+                  child: divisions.isEmpty
+                      ? Text(
+                          isTeacher
+                              ? 'You are not assigned to any division '
+                                    'for this subject, so progress '
+                                    'cannot be recorded.'
+                              : 'No divisions found for this subject.',
+                          style: const TextStyle(color: AppTheme.textSecondary),
                         )
-                        .toList(),
-                    onChanged: (v) =>
-                        setState(() => _statusDivisionId = v),
-                  ),
+                      : DropdownButtonFormField<String>(
+                          initialValue:
+                              divisions.any((d) => d['id'] == _statusDivisionId)
+                              ? _statusDivisionId
+                              : null,
+                          decoration: const InputDecoration(
+                            labelText: 'Division (for progress)',
+                          ),
+                          items: divisions
+                              .map(
+                                (d) => DropdownMenuItem(
+                                  value: d['id'] as String,
+                                  child: Text(
+                                    _divisionLabel(d['id'] as String),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: (v) =>
+                              setState(() => _statusDivisionId = v),
+                        ),
                 ),
               ],
             ),
@@ -1002,8 +1155,7 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
                 IconButton(
                   icon: const Icon(Icons.delete_outline),
                   tooltip: 'Delete unit',
-                  onPressed: () =>
-                      _deleteUnit(unit['id'] as String, subjectId),
+                  onPressed: () => _deleteUnit(unit['id'] as String, subjectId),
                 ),
             ],
           ),
@@ -1015,8 +1167,7 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
           for (final topic in unitTopics) _topicRow(topic, subjectId),
           if (_canEditStructure)
             TextButton(
-              onPressed: () =>
-                  _addTopic(unit['id'] as String, subjectId),
+              onPressed: () => _addTopic(unit['id'] as String, subjectId),
               child: const Text('Add topic'),
             ),
         ],
@@ -1028,9 +1179,11 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
     final topicId = topic['id'] as String;
     final status = _progressStatusFor(topicId);
     final canMark =
-        _canEditStructure &&
-        _statusTeacherId != null &&
-        _statusDivisionId != null;
+        _canMarkProgress &&
+        _statusDivisionId != null &&
+        (_user?.role == AppRole.teacher
+            ? _myTeacher != null
+            : _statusTeacherId != null);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
@@ -1051,9 +1204,7 @@ class _SyllabusPageState extends ConsumerState<SyllabusPage> {
             ),
           ),
           AppTheme.statusChip(
-            SyllabusTopicStatus.label(
-              status ?? SyllabusTopicStatus.pending,
-            ),
+            SyllabusTopicStatus.label(status ?? SyllabusTopicStatus.pending),
             status == SyllabusTopicStatus.completed
                 ? AppTheme.success
                 : status == SyllabusTopicStatus.inProgress

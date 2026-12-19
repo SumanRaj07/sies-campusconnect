@@ -39,12 +39,7 @@ class TimetableService {
   // ------------------------------------------------------------------
 
   /// True when two `HH:MM` time ranges overlap.
-  static bool overlaps(
-    String startA,
-    String endA,
-    String startB,
-    String endB,
-  ) {
+  static bool overlaps(String startA, String endA, String startB, String endB) {
     return startA.compareTo(endB) < 0 && startB.compareTo(endA) < 0;
   }
 
@@ -75,9 +70,7 @@ class TimetableService {
         conflicts.add('Teacher already has a lecture at $slot that day.');
       }
       final room = candidate['classroom_id'];
-      if (room != null &&
-          room != '' &&
-          row['classroom_id'] == room) {
+      if (room != null && room != '' && row['classroom_id'] == room) {
         conflicts.add('Classroom is already booked at $slot that day.');
       }
       if (row['division_id'] == candidate['division_id']) {
@@ -162,9 +155,11 @@ class TimetableService {
     final first = DateTime(month.year, month.month, 1);
     final last = DateTime(month.year, month.month + 1, 0);
     final result = <Map<String, dynamic>>[];
-    for (var day = first;
-        !day.isAfter(last);
-        day = day.add(const Duration(days: 1))) {
+    for (
+      var day = first;
+      !day.isAfter(last);
+      day = day.add(const Duration(days: 1))
+    ) {
       for (final row in rows) {
         if (row['status'] == 'cancelled') continue;
         if (row['day_of_week'] != day.weekday) continue;

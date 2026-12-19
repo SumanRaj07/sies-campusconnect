@@ -119,10 +119,7 @@ class AttendanceService {
   ) async {
     final rows = await _db.fetchAll(
       'attendance_sessions',
-      equals: {
-        'lecture_schedule_id': lectureScheduleId,
-        'date': dateKey(date),
-      },
+      equals: {'lecture_schedule_id': lectureScheduleId, 'date': dateKey(date)},
       limit: 1,
     );
     return rows.isEmpty ? null : rows.first;
@@ -175,7 +172,8 @@ class AttendanceService {
         'been submitted and locked.',
       );
     }
-    final session = existing ??
+    final session =
+        existing ??
         await _db.insert('attendance_sessions', {
           'lecture_schedule_id': lectureScheduleId,
           'date': dateKey(date),
@@ -222,10 +220,7 @@ class AttendanceService {
       },
     );
     // Low-attendance alerts, computed from real records.
-    final lecture = await _db.fetchById(
-      'lecture_schedules',
-      lectureScheduleId,
-    );
+    final lecture = await _db.fetchById('lecture_schedules', lectureScheduleId);
     final divisionId = lecture?['division_id'] as String?;
     if (divisionId != null) {
       final students = await _db.fetchAll(
@@ -316,13 +311,10 @@ class AttendanceService {
     if (subjectId != null || divisionId != null) {
       final sessions = await allSessions();
       final lectures = await _db.fetchAll('lecture_schedules');
-      final lectureById = {
-        for (final l in lectures) l['id'] as String: l,
-      };
+      final lectureById = {for (final l in lectures) l['id'] as String: l};
       final wantedSessions = <String>{};
       for (final s in sessions) {
-        final lecture =
-            lectureById[s['lecture_schedule_id'] as String? ?? ''];
+        final lecture = lectureById[s['lecture_schedule_id'] as String? ?? ''];
         if (lecture == null) continue;
         if (subjectId != null && lecture['subject_id'] != subjectId) {
           continue;
@@ -340,9 +332,7 @@ class AttendanceService {
   }
 
   /// Per-student percentages for a division, keyed by student id.
-  Future<Map<String, double>> percentagesForDivision(
-    String divisionId,
-  ) async {
+  Future<Map<String, double>> percentagesForDivision(String divisionId) async {
     final students = await _db.fetchAll(
       'students',
       equals: {'division_id': divisionId},
@@ -365,10 +355,7 @@ class AttendanceService {
   }) async {
     final students = divisionId == null
         ? await _db.fetchAll('students')
-        : await _db.fetchAll(
-            'students',
-            equals: {'division_id': divisionId},
-          );
+        : await _db.fetchAll('students', equals: {'division_id': divisionId});
     final result = <Map<String, dynamic>>[];
     for (final student in students) {
       final pct = await percentageForStudent(
@@ -467,9 +454,7 @@ class AttendanceService {
       }
       final oldStatus = record['status'] as String? ?? '';
       final newStatus = correction['requested_status'] as String;
-      await _db.update('attendance_records', recordId, {
-        'status': newStatus,
-      });
+      await _db.update('attendance_records', recordId, {'status': newStatus});
       await _audit.logChange(
         user: reviewedBy,
         recordType: 'attendance_records',

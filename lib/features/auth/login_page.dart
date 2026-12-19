@@ -53,9 +53,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   Future<void> _forgotPassword() async {
-    final emailController = TextEditingController(
-      text: _emailController.text,
-    );
+    final emailController = TextEditingController(text: _emailController.text);
     final newPasswordController = TextEditingController();
     final auth = AuthService.instance;
     final result = await showDialog<String?>(
@@ -119,9 +117,8 @@ class _LoginPageState extends State<LoginPage> {
               } else {
                 final err = await auth.requestPasswordReset(email);
                 if (context.mounted) {
-                  Navigator.of(context).pop(
-                    err ?? 'Reset link sent. Check your email.',
-                  );
+                  Navigator.of(context)
+                      .pop(err ?? 'Reset link sent. Check your email.');
                 }
               }
             },
@@ -131,9 +128,8 @@ class _LoginPageState extends State<LoginPage> {
       ),
     );
     if (result != null && mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(result)));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(result)));
     }
   }
 
@@ -161,11 +157,7 @@ class _LoginPageState extends State<LoginPage> {
                 children: [
                   if (auth.isDemoMode) const DemoModeBanner(),
                   const SizedBox(height: 24),
-                  const Icon(
-                    Icons.school,
-                    size: 64,
-                    color: AppTheme.primary,
-                  ),
+                  const Icon(Icons.school, size: 64, color: AppTheme.primary),
                   const SizedBox(height: 12),
                   Text(
                     'SIES CampusConnect',

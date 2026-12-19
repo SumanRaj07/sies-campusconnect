@@ -53,8 +53,7 @@ class FeeService {
     final dueDateRaw = feeRow['due_date'] as String?;
     if (dueDateRaw != null && paid < due) {
       final dueDate = DateTime.tryParse(dueDateRaw);
-      if (dueDate != null &&
-          (now ?? DateTime.now()).isAfter(dueDate)) {
+      if (dueDate != null && (now ?? DateTime.now()).isAfter(dueDate)) {
         return 'overdue';
       }
     }
@@ -70,8 +69,7 @@ class FeeService {
     if (count <= 1) return [total];
     final base = (total / count * 100).floor() / 100;
     final parts = List<double>.filled(count, base);
-    final remainder =
-        double.parse((total - base * count).toStringAsFixed(2));
+    final remainder = double.parse((total - base * count).toStringAsFixed(2));
     parts[count - 1] = double.parse(
       (parts[count - 1] + remainder).toStringAsFixed(2),
     );
@@ -120,7 +118,9 @@ class FeeService {
       rows = rows.where((r) => r['course_id'] == courseId).toList();
     }
     if (academicYearId != null) {
-      rows = rows.where((r) => r['academic_year_id'] == academicYearId).toList();
+      rows = rows
+          .where((r) => r['academic_year_id'] == academicYearId)
+          .toList();
     }
     return rows;
   }
@@ -172,9 +172,7 @@ class FeeService {
   }
 
   /// All fee rows (optionally scoped to a course's students).
-  Future<List<Map<String, dynamic>>> listStudentFees({
-    String? courseId,
-  }) async {
+  Future<List<Map<String, dynamic>>> listStudentFees({String? courseId}) async {
     var rows = await _db.fetchAll('student_fees');
     rows = rows.where((r) => r['is_deleted'] != true).toList();
     if (courseId == null) return rows;
@@ -226,8 +224,7 @@ class FeeService {
           'due_date': dueDate.toIso8601String().split('T').first,
           'status': 'pending',
           'installment_number': i + 1,
-          'installment_label':
-              'Instalment ${i + 1} of ${parts.length}',
+          'installment_label': 'Instalment ${i + 1} of ${parts.length}',
         });
         created++;
         await _audit.logChange(

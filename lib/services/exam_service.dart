@@ -75,11 +75,9 @@ class ExamService {
     for (final r in results) {
       final credit = (r['credits'] as num?)?.toDouble() ?? 0;
       if (credit <= 0) continue;
-      final grade = r['grade'] as String? ??
-          gradeFor(
-            _percentage(r),
-            _passingPercentage(r),
-          );
+      final grade =
+          r['grade'] as String? ??
+          gradeFor(_percentage(r), _passingPercentage(r));
       points += gradePointFor(grade) * credit;
       credits += credit;
     }
@@ -163,8 +161,7 @@ class ExamService {
       orderBy: 'scheduled_at',
       ascending: false,
     );
-    if (user.role == AppRole.principal ||
-        user.role == AppRole.administrator) {
+    if (user.role == AppRole.principal || user.role == AppRole.administrator) {
       return rows;
     }
     if (user.role == AppRole.student || user.role == AppRole.parent) {
@@ -206,12 +203,8 @@ class ExamService {
   /// Whether [user] may enter or edit marks for [exam]: the creator,
   /// an assigned teacher, the HOD of the subject's department, or the
   /// Principal / Administrator.
-  Future<bool> canManageExam(
-    User user,
-    Map<String, dynamic> exam,
-  ) async {
-    if (user.role == AppRole.principal ||
-        user.role == AppRole.administrator) {
+  Future<bool> canManageExam(User user, Map<String, dynamic> exam) async {
+    if (user.role == AppRole.principal || user.role == AppRole.administrator) {
       return true;
     }
     if (exam['created_by'] == user.id) return true;
@@ -274,9 +267,7 @@ class ExamService {
     return rows.where((r) => r['published'] == true).toList();
   }
 
-  Future<List<Map<String, dynamic>>> questionBanksFor(
-    String subjectId,
-  ) {
+  Future<List<Map<String, dynamic>>> questionBanksFor(String subjectId) {
     return _db.fetchAll(
       'question_banks',
       equals: {'subject_id': subjectId},
@@ -328,14 +319,11 @@ class ExamService {
       orderBy: 'submitted_at',
       ascending: false,
     );
-    if (user.role == AppRole.principal ||
-        user.role == AppRole.administrator) {
+    if (user.role == AppRole.principal || user.role == AppRole.administrator) {
       return rows;
     }
     final exams = await _db.fetchAll('examinations');
-    final examById = {
-      for (final e in exams) e['id'] as String: e,
-    };
+    final examById = {for (final e in exams) e['id'] as String: e};
     return rows.where((s) {
       final exam = examById[s['examination_id'] as String];
       if (exam == null) return false;
@@ -347,9 +335,7 @@ class ExamService {
   /// Audit trail for one examination and its submissions / results.
   Future<List<Map<String, dynamic>>> activityLog(String examId) async {
     final entries = <Map<String, dynamic>>[];
-    entries.addAll(
-      await _audit.historyFor('examinations', examId, limit: 50),
-    );
+    entries.addAll(await _audit.historyFor('examinations', examId, limit: 50));
     final submissions = await submissionsForExam(examId);
     for (final s in submissions) {
       entries.addAll(
@@ -395,9 +381,7 @@ class ExamService {
     }
     if (passingMarks != null &&
         (passingMarks < 0 || passingMarks > totalMarks)) {
-      throw ArgumentError(
-        'Passing marks must be between 0 and $totalMarks.',
-      );
+      throw ArgumentError('Passing marks must be between 0 and $totalMarks.');
     }
     const allowedTypes = {'unit_test', 'internal', 'semester', 'online'};
     if (!allowedTypes.contains(examType)) {
@@ -593,10 +577,7 @@ class ExamService {
     required String studentId,
     required Map<String, dynamic> answers,
   }) async {
-    final existing = await mySubmission(
-      exam['id'] as String,
-      studentId,
-    );
+    final existing = await mySubmission(exam['id'] as String, studentId);
     if (existing != null) {
       throw StateError('This exam has already been submitted.');
     }
@@ -638,10 +619,7 @@ class ExamService {
       recordType: 'examination_submissions',
       recordId: submission['id'] as String,
       action: 'create',
-      newValue: {
-        'examination_id': exam['id'],
-        'auto_marks': autoMarks,
-      },
+      newValue: {'examination_id': exam['id'], 'auto_marks': autoMarks},
     );
     if (auditId == null) {
       throw StateError('Submission saved but the audit log failed.');
@@ -665,9 +643,7 @@ class ExamService {
       final max = (q['marks'] as num?)?.toDouble() ?? 0;
       final given = marksByQuestionId[q['id'] as String] ?? 0;
       if (given < 0 || given > max) {
-        throw ArgumentError(
-          'Marks for a question must be between 0 and $max.',
-        );
+        throw ArgumentError('Marks for a question must be between 0 and $max.');
       }
       descriptiveTotal += given;
     }
@@ -743,10 +719,7 @@ class ExamService {
     final grade = gradeFor(total <= 0 ? 0 : marks * 100 / total, passingPct);
     final existing = await _db.fetchAll(
       'examination_results',
-      equals: {
-        'examination_id': exam['id'] as String,
-        'student_id': studentId,
-      },
+      equals: {'examination_id': exam['id'] as String, 'student_id': studentId},
       limit: 1,
     );
     final Map<String, dynamic> saved;
@@ -763,11 +736,7 @@ class ExamService {
       saved = await _db.update(
         'examination_results',
         existing.first['id'] as String,
-        {
-          'marks_obtained': marks,
-          'grade': grade,
-          'remarks': remarks?.trim(),
-        },
+        {'marks_obtained': marks, 'grade': grade, 'remarks': remarks?.trim()},
       );
     }
     final auditId = await _audit.logChange(
@@ -796,9 +765,7 @@ class ExamService {
     for (final r in results) {
       await _db.update('examination_results', r['id'] as String, {
         'published': published,
-        'published_at': published
-            ? DateTime.now().toIso8601String()
-            : null,
+        'published_at': published ? DateTime.now().toIso8601String() : null,
       });
     }
     await _audit.logChange(

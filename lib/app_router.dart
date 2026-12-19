@@ -196,19 +196,13 @@ GoRouter buildRouter() {
       return null;
     },
     routes: [
-      GoRoute(
-        path: '/login',
-        builder: (context, state) => const LoginPage(),
-      ),
+      GoRoute(path: '/login', builder: (context, state) => const LoginPage()),
       GoRoute(
         path: '/unauthorized',
         builder: (context, state) => const UnauthorizedPage(),
       ),
       for (final route in appRoutes)
-        GoRoute(
-          path: route.path,
-          builder: (context, state) => route.builder(),
-        ),
+        GoRoute(path: route.path, builder: (context, state) => route.builder()),
     ],
     errorBuilder: (context, state) => const UnauthorizedPage(),
   );

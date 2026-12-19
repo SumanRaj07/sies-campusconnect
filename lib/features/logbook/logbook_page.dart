@@ -15,9 +15,10 @@ import '../../widgets/app_shell.dart';
 /// Faculty logbook.
 ///
 /// Daily lecture records: topics taught, classes conducted, practical
-/// sessions, academic activities and remarks. HODs verify entries of
-/// their own department; the Principal reviews verified entries.
-/// Exportable to CSV.
+/// sessions, academic activities and remarks. Teachers write their own
+/// entries; HODs view and verify entries of their own department but
+/// never create/edit/delete entries; the Principal reviews verified
+/// entries. Exportable to CSV.
 class LogbookPage extends ConsumerStatefulWidget {
   const LogbookPage({super.key});
 
@@ -116,12 +117,11 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
         '${row['start_time']}–${row['end_time']}';
   }
 
+  /// Create entries: teacher (own), principal, administrator.
+  /// HOD is view/verify only; students/parents have no access.
   bool get _canWrite {
     final role = _user?.role;
-    return role == AppRole.teacher ||
-        role == AppRole.hod ||
-        role == AppRole.principal ||
-        role == AppRole.administrator;
+    return role != null && AuthService.canWrite(role, AppModule.logbook);
   }
 
   bool _canVerify(Map<String, dynamic> entry) {
@@ -144,6 +144,8 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
         (entry['status'] as String? ?? '') == LogbookStatus.verified;
   }
 
+  /// Edit/delete: principal/administrator, or the entry's own teacher.
+  /// HODs never edit or delete entries, even their own.
   bool _canEdit(Map<String, dynamic> entry) {
     final user = _user;
     if (user == null) return false;
@@ -151,19 +153,23 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
         LogbookStatus.pending) {
       return false;
     }
-    if (user.role == AppRole.principal ||
-        user.role == AppRole.administrator) {
-      return true;
-    }
+    if (AuthService.canManage(user.role)) return true;
+    if (user.role != AppRole.teacher) return false;
     return _myTeacher != null && entry['teacher_id'] == _myTeacher!['id'];
   }
 
   List<Map<String, dynamic>> get _filteredEntries {
     var rows = _entries;
     final role = _user?.role;
-    if (role == AppRole.teacher && _myTeacher != null) {
+    if (role == null || !AuthService.isStaff(role)) {
+      return [];
+    }
+    if (role == AppRole.teacher) {
+      // No linked teacher record -> no entries, never everyone's.
+      if (_myTeacher == null) return [];
       rows = rows.where((e) => e['teacher_id'] == _myTeacher!['id']).toList();
-    } else if (role == AppRole.hod && _user?.departmentId != null) {
+    } else if (role == AppRole.hod) {
+      if (_user?.departmentId == null) return [];
       final deptTeacherIds = _teachers
           .where((t) => t['department_id'] == _user!.departmentId)
           .map((t) => t['id'] as String)
@@ -242,8 +248,47 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
   Future<void> _openEntryForm({Map<String, dynamic>? existing}) async {
     final user = _user;
     if (user == null) return;
-    String? teacherId = existing?['teacher_id'] as String? ??
-        _myTeacher?['id'] as String?;
+    if (existing == null && !_canWrite) {
+      _showMessage(
+        'You do not have permission to create logbook entries.',
+        isError: true,
+      );
+      return;
+    }
+    if (existing != null && !_canEdit(existing)) {
+      _showMessage(
+        'Only the entry\'s teacher, Principal or Administrator can '
+        'edit this entry.',
+        isError: true,
+      );
+      return;
+    }
+    if (user.role == AppRole.teacher && _myTeacher == null) {
+      _showMessage(
+        'No teacher record is linked to your account, so entries '
+        'cannot be saved.',
+        isError: true,
+      );
+      return;
+    }
+    if (AuthService.canManage(user.role) && _teachers.isEmpty) {
+      _showMessage(
+        'No teachers found. A teacher must exist before a logbook '
+        'entry can be created.',
+        isError: true,
+      );
+      return;
+    }
+    // Teachers always write as themselves; principal/administrator
+    // pick the teacher in the form.
+    String? teacherId;
+    if (user.role == AppRole.teacher) {
+      teacherId = _myTeacher?['id'] as String?;
+    } else if (existing != null) {
+      teacherId = existing['teacher_id'] as String?;
+    } else {
+      teacherId = _myTeacher?['id'] as String?;
+    }
     DateTime date = existing == null
         ? DateTime.now()
         : DateTime.tryParse(existing['date'] as String? ?? '') ??
@@ -258,142 +303,158 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
       text: existing?['remarks'] as String? ?? '',
     );
     final formKey = GlobalKey<FormState>();
-    final myLectures = _lectures.where((l) {
-      if (teacherId == null) return false;
-      return l['teacher_id'] == teacherId;
-    }).toList();
 
     final saved = await showDialog<bool>(
       context: context,
       builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: Text(existing == null ? 'New logbook entry' : 'Edit entry'),
-          content: Form(
-            key: formKey,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (_user?.role == AppRole.principal ||
-                      _user?.role == AppRole.administrator)
+        builder: (context, setDialogState) {
+          final myLectures = _lectures
+              .where((l) => teacherId != null && l['teacher_id'] == teacherId)
+              .toList();
+          return AlertDialog(
+            title: Text(existing == null ? 'New logbook entry' : 'Edit entry'),
+            content: Form(
+              key: formKey,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (AuthService.canManage(user.role))
+                      DropdownButtonFormField<String>(
+                        initialValue:
+                            _teachers.any((t) => t['id'] == teacherId)
+                            ? teacherId
+                            : null,
+                        decoration: const InputDecoration(labelText: 'Teacher'),
+                        items: _teachers
+                            .map(
+                              (t) => DropdownMenuItem(
+                                value: t['id'] as String,
+                                child: Text(_teacherName(t['id'] as String)),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: (v) => setDialogState(() {
+                          teacherId = v;
+                          lectureId = null;
+                        }),
+                        validator: (v) =>
+                            v == null ? 'Select a teacher.' : null,
+                      ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Date'),
+                      subtitle: Text(
+                        DateFormat('EEEE, d MMMM yyyy').format(date),
+                      ),
+                      trailing: OutlinedButton(
+                        onPressed: () async {
+                          final picked = await showDatePicker(
+                            context: context,
+                            initialDate: date,
+                            firstDate: DateTime.now().subtract(
+                              const Duration(days: 180),
+                            ),
+                            lastDate: DateTime.now().add(
+                              const Duration(days: 7),
+                            ),
+                          );
+                          if (picked != null) {
+                            setDialogState(() => date = picked);
+                          }
+                        },
+                        child: const Text('Change'),
+                      ),
+                    ),
                     DropdownButtonFormField<String>(
-                      initialValue: teacherId,
-                      decoration: const InputDecoration(labelText: 'Teacher'),
-                      items: _teachers
+                      initialValue: myLectures.any((l) => l['id'] == lectureId)
+                          ? lectureId
+                          : null,
+                      decoration: const InputDecoration(
+                        labelText: 'Linked lecture (optional)',
+                      ),
+                      items: [
+                        const DropdownMenuItem(
+                          value: null,
+                          child: Text('No linked lecture'),
+                        ),
+                        ...myLectures.map(
+                          (l) => DropdownMenuItem(
+                            value: l['id'] as String,
+                            child: Text(_lectureLabel(l['id'] as String)),
+                          ),
+                        ),
+                      ],
+                      onChanged: (v) => setDialogState(() => lectureId = v),
+                    ),
+                    if (myLectures.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 8),
+                        child: Text(
+                          'No lectures are scheduled for this teacher, '
+                          'so the entry will not be linked to a lecture.',
+                          style: TextStyle(color: AppTheme.textSecondary),
+                        ),
+                      ),
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<String>(
+                      initialValue: activityType,
+                      decoration: const InputDecoration(labelText: 'Activity'),
+                      items: LogbookActivity.all
                           .map(
-                            (t) => DropdownMenuItem(
-                              value: t['id'] as String,
-                              child: Text(_teacherName(t['id'] as String)),
+                            (a) => DropdownMenuItem(
+                              value: a,
+                              child: Text(LogbookActivity.label(a)),
                             ),
                           )
                           .toList(),
-                      onChanged: (v) =>
-                          setDialogState(() => teacherId = v),
-                      validator: (v) =>
-                          v == null ? 'Select a teacher.' : null,
+                      onChanged: (v) => setDialogState(
+                        () => activityType = v ?? LogbookActivity.lecture,
+                      ),
                     ),
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Date'),
-                    subtitle: Text(
-                      DateFormat('EEEE, d MMMM yyyy').format(date),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: topicController,
+                      decoration: const InputDecoration(
+                        labelText: 'Topics taught',
+                      ),
+                      maxLines: 3,
                     ),
-                    trailing: OutlinedButton(
-                      onPressed: () async {
-                        final picked = await showDatePicker(
-                          context: context,
-                          initialDate: date,
-                          firstDate: DateTime.now().subtract(
-                            const Duration(days: 180),
-                          ),
-                          lastDate: DateTime.now().add(
-                            const Duration(days: 7),
-                          ),
-                        );
-                        if (picked != null) {
-                          setDialogState(() => date = picked);
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: remarksController,
+                      decoration: const InputDecoration(
+                        labelText: 'Remarks / academic activities',
+                      ),
+                      maxLines: 3,
+                      validator: (v) {
+                        if ((topicController.text.trim().isEmpty) &&
+                            (v == null || v.trim().isEmpty)) {
+                          return 'Enter topics taught or remarks.';
                         }
+                        return null;
                       },
-                      child: const Text('Change'),
                     ),
-                  ),
-                  DropdownButtonFormField<String>(
-                    initialValue: lectureId,
-                    decoration: const InputDecoration(
-                      labelText: 'Linked lecture (optional)',
-                    ),
-                    items: [
-                      const DropdownMenuItem(
-                        value: null,
-                        child: Text('No linked lecture'),
-                      ),
-                      ...myLectures.map(
-                        (l) => DropdownMenuItem(
-                          value: l['id'] as String,
-                          child: Text(_lectureLabel(l['id'] as String)),
-                        ),
-                      ),
-                    ],
-                    onChanged: (v) => setDialogState(() => lectureId = v),
-                  ),
-                  const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: activityType,
-                    decoration: const InputDecoration(labelText: 'Activity'),
-                    items: LogbookActivity.all
-                        .map(
-                          (a) => DropdownMenuItem(
-                            value: a,
-                            child: Text(LogbookActivity.label(a)),
-                          ),
-                        )
-                        .toList(),
-                    onChanged: (v) => setDialogState(
-                      () => activityType = v ?? LogbookActivity.lecture,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    controller: topicController,
-                    decoration: const InputDecoration(
-                      labelText: 'Topics taught',
-                    ),
-                    maxLines: 3,
-                  ),
-                  const SizedBox(height: 12),
-                  TextFormField(
-                    controller: remarksController,
-                    decoration: const InputDecoration(
-                      labelText: 'Remarks / academic activities',
-                    ),
-                    maxLines: 3,
-                    validator: (v) {
-                      if ((topicController.text.trim().isEmpty) &&
-                          (v == null || v.trim().isEmpty)) {
-                        return 'Enter topics taught or remarks.';
-                      }
-                      return null;
-                    },
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                if (formKey.currentState?.validate() ?? false) {
-                  Navigator.of(context).pop(true);
-                }
-              },
-              child: const Text('Save'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: () {
+                  if (formKey.currentState?.validate() ?? false) {
+                    Navigator.of(context).pop(true);
+                  }
+                },
+                child: const Text('Save'),
+              ),
+            ],
+          );
+        },
       ),
     );
     if (saved != true) return;
@@ -401,6 +462,12 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
     if (resolvedTeacherId == null) {
       _showMessage('Select a teacher for this entry.', isError: true);
       return;
+    }
+    if (lectureId != null &&
+        !_lectures.any(
+          (l) => l['id'] == lectureId && l['teacher_id'] == resolvedTeacherId,
+        )) {
+      lectureId = null;
     }
     try {
       if (existing == null) {
@@ -439,6 +506,14 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
   Future<void> _deleteEntry(Map<String, dynamic> entry) async {
     final user = _user;
     if (user == null) return;
+    if (!_canEdit(entry)) {
+      _showMessage(
+        'Only the entry\'s teacher, Principal or Administrator can '
+        'delete this entry.',
+        isError: true,
+      );
+      return;
+    }
     final ok = await _confirm(
       'Delete logbook entry',
       'Delete the entry for ${entry['date']}? This cannot be undone.',
@@ -459,6 +534,14 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
   Future<void> _verifyEntry(Map<String, dynamic> entry) async {
     final user = _user;
     if (user == null) return;
+    if (!_canVerify(entry)) {
+      _showMessage(
+        'Only the HOD of this department or the Principal can verify '
+        'this entry.',
+        isError: true,
+      );
+      return;
+    }
     try {
       await _service.verifyEntry(
         verifiedBy: user,
@@ -476,6 +559,13 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
   Future<void> _reviewEntry(Map<String, dynamic> entry) async {
     final user = _user;
     if (user == null) return;
+    if (!_canReview(entry)) {
+      _showMessage(
+        'Only the Principal can review a verified entry.',
+        isError: true,
+      );
+      return;
+    }
     try {
       await _service.reviewEntry(
         reviewedBy: user,
@@ -491,6 +581,14 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
   }
 
   Future<void> _exportCsv() async {
+    final role = _user?.role;
+    if (role == null || !AuthService.isStaff(role)) {
+      _showMessage(
+        'You do not have permission to export the logbook.',
+        isError: true,
+      );
+      return;
+    }
     try {
       final rows = _filteredEntries.map((e) {
         return {
@@ -591,9 +689,14 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
                   const SizedBox(height: 12),
                   if (_filteredEntries.isEmpty)
                     AppTheme.card(
-                      child: const Text(
-                        'No logbook entries match the current filters.',
-                        style: TextStyle(color: AppTheme.textSecondary),
+                      child: Text(
+                        _entries.isEmpty
+                            ? 'No logbook entries have been recorded yet.'
+                            : 'No logbook entries match the current '
+                                  'filters.',
+                        style: const TextStyle(
+                          color: AppTheme.textSecondary,
+                        ),
                       ),
                     ),
                   for (final entry in _filteredEntries) _entryCard(entry),
@@ -604,6 +707,14 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
   }
 
   Widget _filters() {
+    // Teachers only ever see their own entries, so no teacher filter;
+    // HODs filter within their own department only.
+    final showTeacherFilter = _user?.role != AppRole.teacher;
+    final filterTeachers = _user?.role == AppRole.hod
+        ? _teachers
+              .where((t) => t['department_id'] == _user?.departmentId)
+              .toList()
+        : _teachers;
     return AppTheme.card(
       child: Column(
         children: [
@@ -617,26 +728,31 @@ class _LogbookPageState extends ConsumerState<LogbookPage> {
           const SizedBox(height: 12),
           Row(
             children: [
-              Expanded(
-                child: DropdownButtonFormField<String>(
-                  initialValue: _teacherFilterId,
-                  decoration: const InputDecoration(labelText: 'Teacher'),
-                  items: [
-                    const DropdownMenuItem(
-                      value: null,
-                      child: Text('All teachers'),
-                    ),
-                    ..._teachers.map(
-                      (t) => DropdownMenuItem(
-                        value: t['id'] as String,
-                        child: Text(_teacherName(t['id'] as String)),
+              if (showTeacherFilter) ...[
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    initialValue:
+                        filterTeachers.any((t) => t['id'] == _teacherFilterId)
+                        ? _teacherFilterId
+                        : null,
+                    decoration: const InputDecoration(labelText: 'Teacher'),
+                    items: [
+                      const DropdownMenuItem(
+                        value: null,
+                        child: Text('All teachers'),
                       ),
-                    ),
-                  ],
-                  onChanged: (v) => setState(() => _teacherFilterId = v),
+                      ...filterTeachers.map(
+                        (t) => DropdownMenuItem(
+                          value: t['id'] as String,
+                          child: Text(_teacherName(t['id'] as String)),
+                        ),
+                      ),
+                    ],
+                    onChanged: (v) => setState(() => _teacherFilterId = v),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
+                const SizedBox(width: 12),
+              ],
               Expanded(
                 child: DropdownButtonFormField<String>(
                   initialValue: _statusFilter,

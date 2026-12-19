@@ -42,8 +42,11 @@ class _FeesPageState extends State<FeesPage> {
   List<Map<String, dynamic>> _departments = [];
 
   User get _user => AuthService.instance.currentUser!;
-  bool get _canManage =>
-      _user.role == AppRole.principal || _user.role == AppRole.administrator;
+
+  /// Principal / Administrator / HOD manage fees; student and parent
+  /// are view-only (own / child's records); teacher has no fee access.
+  bool get _canManage => AuthService.canWrite(_user.role, AppModule.fees);
+  bool get _canAccess => AuthService.canAccess(_user.role, AppModule.fees);
   bool get _isStudentOrParent =>
       _user.role == AppRole.student || _user.role == AppRole.parent;
 
@@ -60,6 +63,14 @@ class _FeesPageState extends State<FeesPage> {
   }
 
   Future<void> _load() async {
+    if (!_canAccess) {
+      // Teacher (and any role denied the fees module): load nothing.
+      setState(() {
+        _loading = false;
+        _error = null;
+      });
+      return;
+    }
     setState(() {
       _loading = true;
       _error = null;
@@ -78,21 +89,52 @@ class _FeesPageState extends State<FeesPage> {
         final child = await AuthService.instance.childOfParent(_user.id);
         ownStudentId = child?.id;
       }
-      final structures = await service.listFeeStructures();
-      final feeRows = ownStudentId == null
-          ? await service.listStudentFees()
-          : await service.feesForStudent(ownStudentId);
-      final payments = ownStudentId == null
-          ? await db.fetchAll(
+      var structures = _isStudentOrParent
+          ? <Map<String, dynamic>>[]
+          : await service.listFeeStructures();
+      // Student / parent only ever load their own (child's) rows. If no
+      // linked student record exists they see nothing — never everyone.
+      var feeRows = _isStudentOrParent
+          ? (ownStudentId == null
+                ? <Map<String, dynamic>>[]
+                : await service.feesForStudent(ownStudentId))
+          : await service.listStudentFees();
+      var payments = _isStudentOrParent
+          ? (ownStudentId == null
+                ? <Map<String, dynamic>>[]
+                : await service.paymentsForStudent(ownStudentId))
+          : await db.fetchAll(
               'payment_records',
               orderBy: 'paid_at',
               ascending: false,
-            )
-          : await service.paymentsForStudent(ownStudentId);
-      final students = await StudentService.instance.listStudents();
+            );
+      var students = await StudentService.instance.listStudents();
       final courses = await db.fetchAll('courses');
       final academicYears = await db.fetchAll('academic_years');
       final departments = await db.fetchAll('departments');
+      if (_isStudentOrParent) {
+        students = students.where((st) => st['id'] == ownStudentId).toList();
+      }
+      if (_user.role == AppRole.hod && _user.departmentId != null) {
+        // HOD sees only their own department's fees.
+        final deptCourseIds = courses
+            .where((c) => c['department_id'] == _user.departmentId)
+            .map((c) => c['id'] as String)
+            .toSet();
+        students = students
+            .where((st) => deptCourseIds.contains(st['course_id']))
+            .toList();
+        final deptStudentIds = students.map((st) => st['id'] as String).toSet();
+        structures = structures
+            .where((st) => deptCourseIds.contains(st['course_id']))
+            .toList();
+        feeRows = feeRows
+            .where((r) => deptStudentIds.contains(r['student_id']))
+            .toList();
+        payments = payments
+            .where((pay) => deptStudentIds.contains(pay['student_id']))
+            .toList();
+      }
       if (!mounted) return;
       setState(() {
         _structures = structures;
@@ -163,6 +205,14 @@ class _FeesPageState extends State<FeesPage> {
     );
   }
 
+  /// Defence in depth: write handlers re-check permission even though
+  /// their buttons are already hidden for read-only roles.
+  bool _guardWrite() {
+    if (_canManage) return true;
+    _snack('You do not have permission to change fee records.', isError: true);
+    return false;
+  }
+
   Future<bool> _confirm(String title, String body) async {
     final result = await showDialog<bool>(
       context: context,
@@ -185,11 +235,18 @@ class _FeesPageState extends State<FeesPage> {
   }
 
   Future<void> _openStructureForm({Map<String, dynamic>? existing}) async {
+    if (!_guardWrite()) return;
+    // HOD manages only their own department's courses.
+    final courses = _user.role == AppRole.hod && _user.departmentId != null
+        ? _courses
+              .where((c) => c['department_id'] == _user.departmentId)
+              .toList()
+        : _courses;
     final saved = await showDialog<bool>(
       context: context,
       builder: (context) => _FeeStructureDialog(
         existing: existing,
-        courses: _courses,
+        courses: courses,
         academicYears: _academicYears,
       ),
     );
@@ -197,15 +254,19 @@ class _FeesPageState extends State<FeesPage> {
   }
 
   Future<void> _generateAccounts(Map<String, dynamic> structure) async {
+    if (!_guardWrite()) return;
     final picked = await showDialog<(int, DateTime)>(
       context: context,
       builder: (context) {
         var installments = 2;
-        var dueDate = DateTime(2026, 12, 15);
-        return AlertDialog(
-          title: const Text('Generate fee accounts'),
-          content: StatefulBuilder(
-            builder: (context, setDialogState) => Column(
+        final dueDateController = TextEditingController(
+          text: DateFormat('yyyy-MM-dd').format(DateTime(2026, 12, 15)),
+        );
+        String? dateError;
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('Generate fee accounts'),
+            content: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 DropdownButtonFormField<int>(
@@ -214,36 +275,48 @@ class _FeesPageState extends State<FeesPage> {
                     labelText: 'Number of instalments',
                   ),
                   items: [1, 2, 3, 4]
-                      .map(
-                        (n) => DropdownMenuItem(value: n, child: Text('$n')),
-                      )
+                      .map((n) => DropdownMenuItem(value: n, child: Text('$n')))
                       .toList(),
                   onChanged: (v) => setDialogState(() => installments = v ?? 2),
                 ),
                 const SizedBox(height: 12),
                 TextFormField(
-                  initialValue: DateFormat('yyyy-MM-dd').format(dueDate),
+                  controller: dueDateController,
                   decoration: const InputDecoration(
                     labelText: 'First instalment due date (YYYY-MM-DD)',
                   ),
-                  onChanged: (v) {
-                    final parsed = DateTime.tryParse(v);
-                    if (parsed != null) dueDate = parsed;
-                  },
                 ),
+                if (dateError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    dateError!,
+                    style: const TextStyle(color: AppTheme.error),
+                  ),
+                ],
               ],
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: () {
+                  final dueDate = DateTime.tryParse(
+                    dueDateController.text.trim(),
+                  );
+                  if (dueDate == null) {
+                    setDialogState(
+                      () => dateError = 'Enter the due date as YYYY-MM-DD.',
+                    );
+                    return;
+                  }
+                  Navigator.of(context).pop((installments, dueDate));
+                },
+                child: const Text('Generate'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.of(context).pop((installments, dueDate)),
-              child: const Text('Generate'),
-            ),
-          ],
         );
       },
     );
@@ -251,10 +324,10 @@ class _FeesPageState extends State<FeesPage> {
     final ok = await _confirm(
       'Generate fee accounts',
       'Create fee accounts for every enrolled student of '
-      '${_courseName(structure['course_id'] as String)} '
-      '(${_yearLabel(structure['academic_year_id'] as String)}), '
-      'split into ${picked.$1} instalment(s)? Students who already '
-      'have an account are skipped.',
+          '${_courseName(structure['course_id'] as String)} '
+          '(${_yearLabel(structure['academic_year_id'] as String)}), '
+          'split into ${picked.$1} instalment(s)? Students who already '
+          'have an account are skipped.',
     );
     if (!ok) return;
     try {
@@ -275,16 +348,18 @@ class _FeesPageState extends State<FeesPage> {
   }
 
   Future<void> _recordPayment(Map<String, dynamic> feeRow) async {
+    if (!_guardWrite()) return;
     final picked = await showDialog<(double, String, String?)>(
       context: context,
       builder: (context) {
         final amountController = TextEditingController();
         final refController = TextEditingController();
         var mode = 'cash';
-        return AlertDialog(
-          title: const Text('Record payment'),
-          content: StatefulBuilder(
-            builder: (context, setDialogState) => Column(
+        String? amountError;
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('Record payment'),
+            content: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
@@ -302,7 +377,9 @@ class _FeesPageState extends State<FeesPage> {
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
                   initialValue: mode,
-                  decoration: const InputDecoration(labelText: 'Payment mode *'),
+                  decoration: const InputDecoration(
+                    labelText: 'Payment mode *',
+                  ),
                   items: FeeService.paymentModes
                       .map(
                         (m) => DropdownMenuItem<String>(
@@ -326,27 +403,47 @@ class _FeesPageState extends State<FeesPage> {
                   'connected. Never enter card details here.',
                   style: TextStyle(color: AppTheme.textSecondary, fontSize: 12),
                 ),
+                if (amountError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    amountError!,
+                    style: const TextStyle(color: AppTheme.error),
+                  ),
+                ],
               ],
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: () {
+                  final amount = double.tryParse(amountController.text.trim());
+                  if (amount == null || amount <= 0) {
+                    setDialogState(
+                      () => amountError = 'Enter an amount greater than zero.',
+                    );
+                    return;
+                  }
+                  if (amount > FeeService.balanceOf(feeRow) + 0.005) {
+                    setDialogState(
+                      () => amountError =
+                          'Amount is more than the balance '
+                          '(${_money(FeeService.balanceOf(feeRow))}).',
+                    );
+                    return;
+                  }
+                  Navigator.of(context).pop((
+                    amount,
+                    mode,
+                    refController.text.isEmpty ? null : refController.text,
+                  ));
+                },
+                child: const Text('Record'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                final amount = double.tryParse(amountController.text);
-                if (amount == null || amount <= 0) return;
-                Navigator.of(context).pop((
-                  amount,
-                  mode,
-                  refController.text.isEmpty ? null : refController.text,
-                ));
-              },
-              child: const Text('Record'),
-            ),
-          ],
         );
       },
     );
@@ -381,7 +478,8 @@ class _FeesPageState extends State<FeesPage> {
       (sum, r) => sum + _num(r['amount_paid']),
     );
     final amount = _num(payment['amount']);
-    final paidAt = DateTime.tryParse(payment['paid_at'] as String? ?? '') ??
+    final paidAt =
+        DateTime.tryParse(payment['paid_at'] as String? ?? '') ??
         DateTime.now();
     final result = await showDialog<bool>(
       context: context,
@@ -418,55 +516,69 @@ class _FeesPageState extends State<FeesPage> {
       ),
     );
     if (result != true) return;
-    final bytes = await ReportService.buildReceiptPdf(
-      receiptNumber: payment['receipt_number'] as String,
-      studentName: student?['full_name'] as String? ?? '—',
-      rollNumber: student?['roll_number'] as String? ?? '—',
-      amount: amount,
-      paymentMode:
-          FeeService.paymentModeLabels[payment['payment_mode'] as String? ?? ''] ??
-              (payment['payment_mode'] as String? ?? ''),
-      transactionRef: payment['transaction_ref'] as String?,
-      paidAt: paidAt,
-      recordedBy: _user.fullName,
-      totalDue: totalDue,
-      totalPaid: totalPaid,
-    );
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: 'Save fee receipt',
-      fileName: ReportService.fileNameFor(
-        'receipt-${payment['receipt_number']}',
-        'pdf',
-      ),
-      bytes: bytes,
-    );
-    if (path != null) _snack('Receipt saved.');
+    try {
+      final bytes = await ReportService.buildReceiptPdf(
+        receiptNumber: payment['receipt_number'] as String,
+        studentName: student?['full_name'] as String? ?? '—',
+        rollNumber: student?['roll_number'] as String? ?? '—',
+        amount: amount,
+        paymentMode:
+            FeeService.paymentModeLabels[payment['payment_mode'] as String? ??
+                ''] ??
+            (payment['payment_mode'] as String? ?? ''),
+        transactionRef: payment['transaction_ref'] as String?,
+        paidAt: paidAt,
+        recordedBy: _user.fullName,
+        totalDue: totalDue,
+        totalPaid: totalPaid,
+      );
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save fee receipt',
+        fileName: ReportService.fileNameFor(
+          'receipt-${payment['receipt_number']}',
+          'pdf',
+        ),
+        bytes: bytes,
+      );
+      if (path != null) _snack('Receipt saved.');
+    } on Exception catch (e) {
+      _snack('Could not create the receipt: $e', isError: true);
+    }
   }
 
   double _num(dynamic value) =>
       value is num ? value.toDouble() : double.tryParse('$value') ?? 0;
 
   Future<void> _sendReminder(Map<String, dynamic> feeRow) async {
+    if (!_guardWrite()) return;
     final student = _studentFor(feeRow['student_id'] as String);
-    if (student == null) return;
-    final ok = await FeeService.instance.sendFeeReminder(
-      studentRow: student,
-      outstanding: FeeService.balanceOf(feeRow),
-    );
-    _snack(
-      ok
-          ? 'Reminder sent to ${student['full_name']}.'
-          : 'Could not send the reminder.',
-      isError: !ok,
-    );
+    if (student == null) {
+      _snack('Student record not found for this fee account.', isError: true);
+      return;
+    }
+    try {
+      final ok = await FeeService.instance.sendFeeReminder(
+        studentRow: student,
+        outstanding: FeeService.balanceOf(feeRow),
+      );
+      _snack(
+        ok
+            ? 'Reminder sent to ${student['full_name']}.'
+            : 'Could not send the reminder.',
+        isError: !ok,
+      );
+    } on Exception catch (e) {
+      _snack('Could not send the reminder: $e', isError: true);
+    }
   }
 
   Future<void> _archiveStructure(Map<String, dynamic> structure) async {
+    if (!_guardWrite()) return;
     final ok = await _confirm(
       'Archive fee structure',
       'Archive the fee structure for '
-      '${_courseName(structure['course_id'] as String)}? '
-      'Existing student fee accounts are not affected.',
+          '${_courseName(structure['course_id'] as String)}? '
+          'Existing student fee accounts are not affected.',
     );
     if (!ok) return;
     try {
@@ -492,10 +604,7 @@ class _FeesPageState extends State<FeesPage> {
       final deptId = course.isEmpty
           ? 'unknown'
           : course.first['department_id'] as String;
-      final entry = result.putIfAbsent(
-        deptId,
-        () => {'due': 0, 'paid': 0},
-      );
+      final entry = result.putIfAbsent(deptId, () => {'due': 0, 'paid': 0});
       entry['due'] = entry['due']! + _num(row['amount_due']);
       entry['paid'] = entry['paid']! + _num(row['amount_paid']);
     }
@@ -513,144 +622,158 @@ class _FeesPageState extends State<FeesPage> {
     final sections = _isStudentOrParent
         ? ['My fees', 'Payment history']
         : ['Fee structures', 'Student accounts', 'Payments'];
+    if (!_canAccess) {
+      return const AppShell(
+        title: 'Fees & Payments',
+        body: Center(
+          child: Padding(
+            padding: AppTheme.pagePadding,
+            child: Text(
+              'You do not have access to fee records.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: AppTheme.textSecondary),
+            ),
+          ),
+        ),
+      );
+    }
     return AppShell(
       title: 'Fees & Payments',
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: AppTheme.pagePadding,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          _error!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: AppTheme.error),
-                        ),
-                        const SizedBox(height: 12),
-                        ElevatedButton(
-                          onPressed: _load,
-                          child: const Text('Retry'),
-                        ),
-                      ],
+          ? Center(
+              child: Padding(
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppTheme.error),
                     ),
-                  ),
-                )
-              : RefreshIndicator(
-                  onRefresh: _load,
-                  child: SingleChildScrollView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: AppTheme.pagePadding,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        AppTheme.card(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Collection summary',
-                                style: Theme.of(context).textTheme.titleLarge,
-                              ),
-                              const SizedBox(height: 8),
-                              _summaryRow(
-                                'Total due',
-                                _money(summary['total_due'] ?? 0),
-                              ),
-                              _summaryRow(
-                                'Collected',
-                                _money(summary['total_paid'] ?? 0),
-                              ),
-                              _summaryRow(
-                                'Outstanding',
-                                _money(summary['outstanding'] ?? 0),
-                                isWarning: (summary['outstanding'] ?? 0) > 0,
-                              ),
-                              const SizedBox(height: 8),
-                              const Text(
-                                'Payments are recorded manually — no '
-                                'payment gateway is connected. Card '
-                                'details are never collected or stored.',
-                                style: TextStyle(
-                                  color: AppTheme.textSecondary,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: [
-                              for (var i = 0; i < sections.length; i++)
-                                Padding(
-                                  padding: const EdgeInsets.only(right: 8),
-                                  child: ChoiceChip(
-                                    label: Text(sections[i]),
-                                    selected: _section == i,
-                                    onSelected: (_) =>
-                                        setState(() => _section = i),
-                                  selectedColor: AppTheme.primary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        if (_isStudentOrParent && _section == 0)
-                          _accountsSection()
-                        else if (_isStudentOrParent && _section == 1)
-                          _paymentsSection()
-                        else if (_section == 0)
-                          _structuresSection()
-                        else if (_section == 1)
-                          _accountsSection()
-                        else
-                          _paymentsSection(),
-                        if (!_isStudentOrParent) ...[
-                          const SizedBox(height: 16),
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: _load,
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    AppTheme.card(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                           Text(
-                            'Collection by department',
+                            'Collection summary',
                             style: Theme.of(context).textTheme.titleLarge,
                           ),
                           const SizedBox(height: 8),
-                          if (_collectionByDepartment.isEmpty)
-                            const Text(
-                              'No fee accounts yet.',
-                              style: TextStyle(color: AppTheme.textSecondary),
-                            )
-                          else
-                            for (final entry in _collectionByDepartment.entries)
-                              AppTheme.card(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      _departmentName(entry.key),
-                                      style: Theme.of(
-                                        context,
-                                      ).textTheme.titleMedium,
-                                    ),
-                                    Text(
-                                      'Due ${_money(entry.value['due'] ?? 0)} • '
-                                      'Collected ${_money(entry.value['paid'] ?? 0)} • '
-                                      'Outstanding ${_money((entry.value['due'] ?? 0) - (entry.value['paid'] ?? 0))}',
-                                      style: const TextStyle(
-                                        color: AppTheme.textSecondary,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
+                          _summaryRow(
+                            'Total due',
+                            _money(summary['total_due'] ?? 0),
+                          ),
+                          _summaryRow(
+                            'Collected',
+                            _money(summary['total_paid'] ?? 0),
+                          ),
+                          _summaryRow(
+                            'Outstanding',
+                            _money(summary['outstanding'] ?? 0),
+                            isWarning: (summary['outstanding'] ?? 0) > 0,
+                          ),
+                          const SizedBox(height: 8),
+                          const Text(
+                            'Payments are recorded manually — no '
+                            'payment gateway is connected. Card '
+                            'details are never collected or stored.',
+                            style: TextStyle(
+                              color: AppTheme.textSecondary,
+                              fontSize: 12,
+                            ),
+                          ),
                         ],
-                      ],
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 12),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (var i = 0; i < sections.length; i++)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: ChoiceChip(
+                                label: Text(sections[i]),
+                                selected: _section == i,
+                                onSelected: (_) => setState(() => _section = i),
+                                selectedColor: AppTheme.primary,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    if (_isStudentOrParent && _section == 0)
+                      _accountsSection()
+                    else if (_isStudentOrParent && _section == 1)
+                      _paymentsSection()
+                    else if (_section == 0)
+                      _structuresSection()
+                    else if (_section == 1)
+                      _accountsSection()
+                    else
+                      _paymentsSection(),
+                    if (!_isStudentOrParent) ...[
+                      const SizedBox(height: 16),
+                      Text(
+                        'Collection by department',
+                        style: Theme.of(context).textTheme.titleLarge,
+                      ),
+                      const SizedBox(height: 8),
+                      if (_collectionByDepartment.isEmpty)
+                        const Text(
+                          'No fee accounts yet.',
+                          style: TextStyle(color: AppTheme.textSecondary),
+                        )
+                      else
+                        for (final entry in _collectionByDepartment.entries)
+                          AppTheme.card(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  _departmentName(entry.key),
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleMedium,
+                                ),
+                                Text(
+                                  'Due ${_money(entry.value['due'] ?? 0)} • '
+                                  'Collected ${_money(entry.value['paid'] ?? 0)} • '
+                                  'Outstanding ${_money((entry.value['due'] ?? 0) - (entry.value['paid'] ?? 0))}',
+                                  style: const TextStyle(
+                                    color: AppTheme.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                    ],
+                  ],
                 ),
+              ),
+            ),
     );
   }
 
@@ -793,12 +916,15 @@ class _FeesPageState extends State<FeesPage> {
         const SizedBox(height: 8),
         if (rows.isEmpty)
           AppTheme.card(
-            child: const Center(
+            child: Center(
               child: Padding(
-                padding: EdgeInsets.all(24),
+                padding: const EdgeInsets.all(24),
                 child: Text(
-                  'No fee accounts yet. Generate them from a fee structure.',
-                  style: TextStyle(color: AppTheme.textSecondary),
+                  _isStudentOrParent
+                      ? 'No fee records found for you yet. '
+                            'Please contact the college office.'
+                      : 'No fee accounts yet. Generate them from a fee structure.',
+                  style: const TextStyle(color: AppTheme.textSecondary),
                   textAlign: TextAlign.center,
                 ),
               ),
@@ -885,7 +1011,10 @@ class _FeesPageState extends State<FeesPage> {
                       ),
                       const Text(
                         'Tap for receipt.',
-                        style: TextStyle(color: AppTheme.textSecondary, fontSize: 12),
+                        style: TextStyle(
+                          color: AppTheme.textSecondary,
+                          fontSize: 12,
+                        ),
                       ),
                     ],
                   ),
@@ -1006,8 +1135,16 @@ class _FeeStructureDialogState extends State<_FeeStructureDialog> {
     _tuition = TextEditingController(text: e?['tuition_fee']?.toString() ?? '');
     _exam = TextEditingController(text: e?['exam_fee']?.toString() ?? '');
     _other = TextEditingController(text: e?['other_fee']?.toString() ?? '');
-    _courseId = e?['course_id'] as String?;
-    _yearId = e?['academic_year_id'] as String?;
+    // Only keep ids that exist in the option lists, otherwise the
+    // dropdowns throw on an initial value with no matching item.
+    final courseId = e?['course_id'] as String?;
+    _courseId = widget.courses.any((c) => c['id'] == courseId)
+        ? courseId
+        : null;
+    final yearId = e?['academic_year_id'] as String?;
+    _yearId = widget.academicYears.any((y) => y['id'] == yearId)
+        ? yearId
+        : null;
   }
 
   @override
@@ -1026,6 +1163,12 @@ class _FeeStructureDialogState extends State<_FeeStructureDialog> {
   }
 
   Future<void> _save() async {
+    if (!AuthService.canWrite(_user.role, AppModule.fees)) {
+      setState(
+        () => _saveError = 'You do not have permission to change fee records.',
+      );
+      return;
+    }
     if (!_formKey.currentState!.validate()) return;
     if (_courseId == null || _yearId == null) {
       setState(() => _saveError = 'Select a course and academic year.');
@@ -1074,40 +1217,64 @@ class _FeeStructureDialogState extends State<_FeeStructureDialog> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              DropdownButtonFormField<String>(
-                initialValue: _courseId,
-                decoration: const InputDecoration(labelText: 'Course *'),
-                items: widget.courses
-                    .map(
-                      (c) => DropdownMenuItem<String>(
-                        value: c['id'] as String,
-                        child: Text(c['name'] as String),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (v) => setState(() => _courseId = v),
-                validator: (v) => v == null ? 'Required' : null,
-              ),
+              if (widget.courses.isEmpty)
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'No courses available — add courses first.',
+                    style: TextStyle(color: AppTheme.error),
+                  ),
+                )
+              else
+                DropdownButtonFormField<String>(
+                  initialValue: _courseId,
+                  decoration: const InputDecoration(labelText: 'Course *'),
+                  items: widget.courses
+                      .map(
+                        (c) => DropdownMenuItem<String>(
+                          value: c['id'] as String,
+                          child: Text(c['name'] as String),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) => setState(() => _courseId = v),
+                  validator: (v) => v == null ? 'Required' : null,
+                ),
               const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: _yearId,
-                decoration: const InputDecoration(labelText: 'Academic year *'),
-                items: widget.academicYears
-                    .map(
-                      (y) => DropdownMenuItem<String>(
-                        value: y['id'] as String,
-                        child: Text(y['label'] as String),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (v) => setState(() => _yearId = v),
-                validator: (v) => v == null ? 'Required' : null,
-              ),
+              if (widget.academicYears.isEmpty)
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'No academic years available — add an academic year first.',
+                    style: TextStyle(color: AppTheme.error),
+                  ),
+                )
+              else
+                DropdownButtonFormField<String>(
+                  initialValue: _yearId,
+                  decoration: const InputDecoration(
+                    labelText: 'Academic year *',
+                  ),
+                  items: widget.academicYears
+                      .map(
+                        (y) => DropdownMenuItem<String>(
+                          value: y['id'] as String,
+                          child: Text(y['label'] as String),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) => setState(() => _yearId = v),
+                  validator: (v) => v == null ? 'Required' : null,
+                ),
               const SizedBox(height: 12),
               TextFormField(
                 controller: _tuition,
-                decoration: const InputDecoration(labelText: 'Tuition fee (Rs) *'),
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                  labelText: 'Tuition fee (Rs) *',
+                ),
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
                 validator: (v) =>
                     _parseAmount(v) == null ? 'Enter a valid amount' : null,
               ),
@@ -1115,21 +1282,30 @@ class _FeeStructureDialogState extends State<_FeeStructureDialog> {
               TextFormField(
                 controller: _exam,
                 decoration: const InputDecoration(labelText: 'Exam fee (Rs) *'),
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
                 validator: (v) =>
                     _parseAmount(v) == null ? 'Enter a valid amount' : null,
               ),
               const SizedBox(height: 12),
               TextFormField(
                 controller: _other,
-                decoration: const InputDecoration(labelText: 'Other fee (Rs) *'),
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                  labelText: 'Other fee (Rs) *',
+                ),
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
                 validator: (v) =>
                     _parseAmount(v) == null ? 'Enter a valid amount' : null,
               ),
               if (_saveError != null) ...[
                 const SizedBox(height: 12),
-                Text(_saveError!, style: const TextStyle(color: AppTheme.error)),
+                Text(
+                  _saveError!,
+                  style: const TextStyle(color: AppTheme.error),
+                ),
               ],
             ],
           ),
@@ -1141,7 +1317,13 @@ class _FeeStructureDialogState extends State<_FeeStructureDialog> {
           child: const Text('Cancel'),
         ),
         ElevatedButton(
-          onPressed: _saving ? null : _save,
+          onPressed:
+              _saving ||
+                  widget.courses.isEmpty ||
+                  widget.academicYears.isEmpty ||
+                  !AuthService.canWrite(_user.role, AppModule.fees)
+              ? null
+              : _save,
           child: _saving
               ? const SizedBox(
                   width: 18,

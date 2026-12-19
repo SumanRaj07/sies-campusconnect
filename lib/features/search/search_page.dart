@@ -101,6 +101,8 @@ class _SearchPageState extends State<SearchPage> {
           : null;
 
       final results = <_SearchResult>[];
+      String? ownCourseId;
+      String? ownDivisionId;
 
       // Students (own record only for student/parent roles).
       if (AuthService.canAccess(role, AppModule.students) ||
@@ -118,13 +120,22 @@ class _SearchPageState extends State<SearchPage> {
               ? []
               : students.where((s) => s['id'] == child.id).toList();
         }
+        if ((role == AppRole.student || role == AppRole.parent) &&
+            scoped.isNotEmpty) {
+          ownCourseId = scoped.first['course_id'] as String?;
+          ownDivisionId = scoped.first['division_id'] as String?;
+        }
         for (final s in scoped) {
           results.add(
             _SearchResult(
               type: 'student',
               title: s['full_name'] as String? ?? 'Unknown',
               subtitle: 'Roll ${s['roll_number']} • Student',
-              route: '/students',
+              // Student/parent are denied the Students module; their
+              // own/child record lives on the dashboard.
+              route: AuthService.canAccess(role, AppModule.students)
+                  ? '/students'
+                  : '/',
               createdAt: _parseDate(s['created_at'] as String?),
             ),
           );
@@ -141,7 +152,8 @@ class _SearchPageState extends State<SearchPage> {
             _SearchResult(
               type: 'teacher',
               title: t['full_name'] as String? ?? 'Unknown',
-              subtitle: '${t['employee_id']} • ${t['designation'] ?? 'Faculty'}',
+              subtitle:
+                  '${t['employee_id']} • ${t['designation'] ?? 'Faculty'}',
               route: '/teachers',
               createdAt: _parseDate(t['created_at'] as String?),
             ),
@@ -149,29 +161,50 @@ class _SearchPageState extends State<SearchPage> {
         }
       }
 
+      final courses = await db.fetchAll('courses');
+      final ownDepartmentId = ownCourseId == null
+          ? null
+          : courses
+                .where((c) => c['id'] == ownCourseId)
+                .map((c) => c['department_id'] as String?)
+                .firstOrNull;
       final departments = await db.fetchAll('departments');
       for (final d in departments) {
         if (deptId != null && d['id'] != deptId) continue;
+        // Students/parents only see their own/child's department.
+        if ((role == AppRole.student || role == AppRole.parent) &&
+            d['id'] != ownDepartmentId) {
+          continue;
+        }
         results.add(
           _SearchResult(
             type: 'department',
             title: d['name'] as String,
             subtitle: 'Department • ${d['code']}',
-            route: '/admin',
+            // The control center is principal-only; everyone else
+            // lands on their dashboard instead of a lock screen.
+            route: role == AppRole.principal ? '/admin' : '/',
             createdAt: _parseDate(d['created_at'] as String?),
           ),
         );
       }
 
-      final courses = await db.fetchAll('courses');
       for (final c in courses) {
         if (deptId != null && c['department_id'] != deptId) continue;
+        if ((role == AppRole.student || role == AppRole.parent) &&
+            c['id'] != ownCourseId) {
+          continue;
+        }
         results.add(
           _SearchResult(
             type: 'course',
             title: c['name'] as String,
             subtitle: 'Course • ${c['code']} • ${c['duration_years']} years',
-            route: '/admin',
+            route: role == AppRole.principal
+                ? '/admin'
+                : AuthService.canAccess(role, AppModule.syllabus)
+                ? '/syllabus'
+                : '/',
             createdAt: _parseDate(c['created_at'] as String?),
           ),
         );
@@ -179,6 +212,11 @@ class _SearchPageState extends State<SearchPage> {
 
       final subjects = await db.fetchAll('subjects');
       for (final s in subjects) {
+        // Parents are denied the syllabus module.
+        if (!AuthService.canAccess(role, AppModule.syllabus)) break;
+        if (role == AppRole.student && s['course_id'] != ownCourseId) {
+          continue;
+        }
         if (deptId != null) {
           final course = courses
               .where((c) => c['id'] == s['course_id'])
@@ -191,14 +229,17 @@ class _SearchPageState extends State<SearchPage> {
           _SearchResult(
             type: 'subject',
             title: s['name'] as String,
-            subtitle: 'Subject • ${s['code']} • Semester ${s['semester_number']}',
+            subtitle:
+                'Subject • ${s['code']} • Semester ${s['semester_number']}',
             route: '/syllabus',
             createdAt: _parseDate(s['created_at'] as String?),
           ),
         );
       }
 
-      final notices = await db.fetchAll('notices');
+      final notices = AuthService.canAccess(role, AppModule.notices)
+          ? await db.fetchAll('notices')
+          : <Map<String, dynamic>>[];
       for (final n in notices) {
         results.add(
           _SearchResult(
@@ -213,7 +254,25 @@ class _SearchPageState extends State<SearchPage> {
 
       if (AuthService.canAccess(role, AppModule.examinations)) {
         final exams = await db.fetchAll('examinations');
+        Set<String>? scopedDivisionIds;
+        if (role == AppRole.student || role == AppRole.parent) {
+          scopedDivisionIds = ownDivisionId == null ? {} : {ownDivisionId};
+        } else if (deptId != null) {
+          final deptCourseIds = courses
+              .where((c) => c['department_id'] == deptId)
+              .map((c) => c['id'] as String)
+              .toSet();
+          final divisions = await db.fetchAll('divisions');
+          scopedDivisionIds = divisions
+              .where((d) => deptCourseIds.contains(d['course_id']))
+              .map((d) => d['id'] as String)
+              .toSet();
+        }
         for (final e in exams) {
+          if (scopedDivisionIds != null &&
+              !scopedDivisionIds.contains(e['division_id'])) {
+            continue;
+          }
           results.add(
             _SearchResult(
               type: 'examination',
@@ -228,12 +287,24 @@ class _SearchPageState extends State<SearchPage> {
 
       if (AuthService.canAccess(role, AppModule.notes)) {
         final notes = await db.fetchAll('study_materials');
+        final subjectCourse = {
+          for (final sub in subjects)
+            sub['id'] as String: sub['course_id'] as String?,
+        };
+        final courseDept = {
+          for (final c in courses)
+            c['id'] as String: c['department_id'] as String?,
+        };
         for (final n in notes) {
+          final courseId = subjectCourse[n['subject_id']];
+          if (deptId != null && courseDept[courseId] != deptId) continue;
+          if (role == AppRole.student && courseId != ownCourseId) continue;
           results.add(
             _SearchResult(
               type: 'note',
               title: n['title'] as String,
-              subtitle: 'Study note${n['file_name'] != null ? ' • ${n['file_name']}' : ''}',
+              subtitle:
+                  'Study note${n['file_name'] != null ? ' • ${n['file_name']}' : ''}',
               route: '/notes',
               createdAt: _parseDate(n['created_at'] as String?),
             ),
@@ -241,7 +312,10 @@ class _SearchPageState extends State<SearchPage> {
         }
       }
 
-      final events = await db.fetchAll('events');
+      // Parents are denied the events module.
+      final events = AuthService.canAccess(role, AppModule.events)
+          ? await db.fetchAll('events')
+          : <Map<String, dynamic>>[];
       for (final e in events) {
         results.add(
           _SearchResult(
@@ -259,6 +333,10 @@ class _SearchPageState extends State<SearchPage> {
       setState(() {
         _allResults = results;
         _loading = false;
+        if (_typeFilter != 'all' &&
+            !results.any((r) => r.type == _typeFilter)) {
+          _typeFilter = 'all';
+        }
       });
     } on Exception catch (e) {
       if (!mounted) return;
@@ -285,10 +363,7 @@ class _SearchPageState extends State<SearchPage> {
     }
     if (q.isNotEmpty) {
       rows = rows
-          .where(
-            (r) =>
-                '${r.title} ${r.subtitle}'.toLowerCase().contains(q),
-          )
+          .where((r) => '${r.title} ${r.subtitle}'.toLowerCase().contains(q))
           .toList();
     }
     return rankResults(rows, q, _sort);
@@ -337,142 +412,143 @@ class _SearchPageState extends State<SearchPage> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: AppTheme.pagePadding,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
+          ? Center(
+              child: Padding(
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: _load,
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    TextField(
+                      controller: _searchController,
+                      autofocus: true,
+                      decoration: const InputDecoration(
+                        hintText: 'Search…',
+                        prefixIcon: Icon(Icons.search),
+                      ),
+                      onChanged: (v) => setState(() => _query = v),
+                    ),
+                    const SizedBox(height: 12),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final entry in _typeLabels.entries.where(
+                            (e) => e.key == 'all' || (counts[e.key] ?? 0) > 0,
+                          ))
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: ChoiceChip(
+                                label: Text(
+                                  entry.key == 'all'
+                                      ? entry.value
+                                      : '${entry.value} (${counts[entry.key] ?? 0})',
+                                ),
+                                selected: _typeFilter == entry.key,
+                                onSelected: (_) =>
+                                    setState(() => _typeFilter = entry.key),
+                                selectedColor: AppTheme.primary,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
                       children: [
                         Text(
-                          _error!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: AppTheme.error),
+                          _query.isEmpty
+                              ? '${_allResults.length} item(s) indexed'
+                              : '${rows.length} result(s) for "$_query"',
+                          style: Theme.of(context).textTheme.titleMedium,
                         ),
-                        const SizedBox(height: 12),
-                        ElevatedButton(
-                          onPressed: _load,
-                          child: const Text('Retry'),
-                        ),
-                      ],
-                    ),
-                  ),
-                )
-              : RefreshIndicator(
-                  onRefresh: _load,
-                  child: SingleChildScrollView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: AppTheme.pagePadding,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        TextField(
-                          controller: _searchController,
-                          autofocus: true,
-                          decoration: const InputDecoration(
-                            hintText:
-                                'Search students, faculty, subjects, notices…',
-                            prefixIcon: Icon(Icons.search),
-                          ),
-                          onChanged: (v) => setState(() => _query = v),
-                        ),
-                        const SizedBox(height: 12),
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: [
-                              for (final entry in _typeLabels.entries)
-                                Padding(
-                                  padding: const EdgeInsets.only(right: 8),
-                                  child: ChoiceChip(
-                                    label: Text(
-                                      entry.key == 'all'
-                                          ? entry.value
-                                          : '${entry.value} (${counts[entry.key] ?? 0})',
-                                    ),
-                                    selected: _typeFilter == entry.key,
-                                    onSelected: (_) => setState(
-                                      () => _typeFilter = entry.key,
-                                    ),
-                                    selectedColor: AppTheme.primary,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Row(
-                          children: [
-                            Text(
-                              _query.isEmpty
-                                  ? '${_allResults.length} item(s) indexed'
-                                  : '${rows.length} result(s) for "$_query"',
-                              style: Theme.of(context).textTheme.titleMedium,
+                        const Spacer(),
+                        DropdownButton<String>(
+                          value: _sort,
+                          underline: const SizedBox.shrink(),
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'relevance',
+                              child: Text('Most relevant'),
                             ),
-                            const Spacer(),
-                            DropdownButton<String>(
-                              value: _sort,
-                              underline: const SizedBox.shrink(),
-                              items: const [
-                                DropdownMenuItem(
-                                  value: 'relevance',
-                                  child: Text('Most relevant'),
-                                ),
-                                DropdownMenuItem(
-                                  value: 'name',
-                                  child: Text('Name A–Z'),
-                                ),
-                                DropdownMenuItem(
-                                  value: 'newest',
-                                  child: Text('Newest first'),
-                                ),
-                              ],
-                              onChanged: (v) => setState(() => _sort = v ?? 'relevance'),
+                            DropdownMenuItem(
+                              value: 'name',
+                              child: Text('Name A–Z'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'newest',
+                              child: Text('Newest first'),
                             ),
                           ],
+                          onChanged: (v) =>
+                              setState(() => _sort = v ?? 'relevance'),
                         ),
-                        const SizedBox(height: 8),
-                        if (rows.isEmpty)
-                          AppTheme.card(
-                            child: Center(
-                              child: Padding(
-                                padding: const EdgeInsets.all(24),
-                                child: Text(
-                                  _query.isEmpty
-                                      ? 'Type above to search across the college.'
-                                      : 'No results for "$_query". Try a different spelling or a roll number.',
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                    color: AppTheme.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          for (final result in rows)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: AppTheme.card(
-                                child: ListTile(
-                                  contentPadding: EdgeInsets.zero,
-                                  leading: Icon(
-                                    _typeIcons[result.type] ??
-                                        Icons.search_outlined,
-                                  ),
-                                  title: Text(result.title),
-                                  subtitle: Text(result.subtitle),
-                                  trailing: AppTheme.statusChip(
-                                    _typeLabels[result.type] ?? result.type,
-                                    AppTheme.textSecondary,
-                                  ),
-                                  onTap: () => context.go(result.route),
-                                ),
-                              ),
-                            ),
                       ],
                     ),
-                  ),
+                    const SizedBox(height: 8),
+                    if (rows.isEmpty)
+                      AppTheme.card(
+                        child: Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Text(
+                              _query.isEmpty
+                                  ? 'Type above to search across the college.'
+                                  : 'No results for "$_query". Try a different spelling or a roll number.',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: AppTheme.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      for (final result in rows)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: AppTheme.card(
+                            child: ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(
+                                _typeIcons[result.type] ??
+                                    Icons.search_outlined,
+                              ),
+                              title: Text(result.title),
+                              subtitle: Text(result.subtitle),
+                              trailing: AppTheme.statusChip(
+                                _typeLabels[result.type] ?? result.type,
+                                AppTheme.textSecondary,
+                              ),
+                              onTap: () => context.go(result.route),
+                            ),
+                          ),
+                        ),
+                  ],
                 ),
+              ),
+            ),
     );
   }
 }

@@ -31,7 +31,8 @@ class EventService {
       orderBy: 'starts_at',
       ascending: false,
     );
-    final isStaff = user.role == AppRole.principal ||
+    final isStaff =
+        user.role == AppRole.principal ||
         user.role == AppRole.administrator ||
         user.role == AppRole.hod ||
         user.role == AppRole.teacher;
@@ -91,11 +92,7 @@ class EventService {
     }
     final event = await _db.fetchById('events', eventId);
     if (event == null) return null;
-    final users = await _db.fetchAll(
-      'users',
-      equals: {'id': userId},
-      limit: 1,
-    );
+    final users = await _db.fetchAll('users', equals: {'id': userId}, limit: 1);
     return {
       'event': event,
       'participant_name': users.isEmpty
@@ -109,9 +106,7 @@ class EventService {
   Future<Map<String, int>> countsFor(String eventId) async {
     final registrations = await registrationsFor(eventId);
     final attendance = await attendanceFor(eventId);
-    final present = attendance
-        .where((a) => a['status'] == 'present')
-        .length;
+    final present = attendance.where((a) => a['status'] == 'present').length;
     return {
       'registered': registrations.length,
       'attended': present,
@@ -198,10 +193,7 @@ class EventService {
     return saved;
   }
 
-  Future<void> deleteEvent(
-    Map<String, dynamic> event,
-    User deletedBy,
-  ) async {
+  Future<void> deleteEvent(Map<String, dynamic> event, User deletedBy) async {
     final id = event['id'] as String;
     for (final r in await registrationsFor(id)) {
       await _db.delete('event_registrations', r['id'] as String);
@@ -227,10 +219,7 @@ class EventService {
     required Map<String, dynamic> event,
     required User user,
   }) async {
-    final existing = await myRegistration(
-      event['id'] as String,
-      user.id,
-    );
+    final existing = await myRegistration(event['id'] as String, user.id);
     if (existing != null) {
       throw StateError('You are already registered for this event.');
     }

@@ -187,9 +187,7 @@ class StudentService {
       recordType: 'students',
       recordId: id,
       action: 'update',
-      oldValue: {
-        for (final k in changes.keys) k: studentRow[k],
-      },
+      oldValue: {for (final k in changes.keys) k: studentRow[k]},
       newValue: changes,
     );
   }
@@ -319,9 +317,7 @@ class StudentService {
     final lines = <String>[header.join(',')];
     for (final row in rows) {
       lines.add(
-        header
-            .map((h) => _csvCell(row[h]?.toString() ?? ''))
-            .join(','),
+        header.map((h) => _csvCell(row[h]?.toString() ?? '')).join(','),
       );
     }
     return lines.join('\n');

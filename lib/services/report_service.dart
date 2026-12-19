@@ -63,19 +63,16 @@ class ReportService {
           children: [
             pw.Text(
               'SIES College of Commerce and Economics',
-              style: pw.TextStyle(
-                fontSize: 16,
-                fontWeight: pw.FontWeight.bold,
-              ),
+              style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold),
             ),
             pw.Text(
               title,
-              style: pw.TextStyle(
-                fontSize: 13,
-                fontWeight: pw.FontWeight.bold,
-              ),
+              style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold),
             ),
-            pw.Text(subtitle.replaceAll('\u2022', '|'), style: const pw.TextStyle(fontSize: 10)),
+            pw.Text(
+              subtitle.replaceAll('\u2022', '|'),
+              style: const pw.TextStyle(fontSize: 10),
+            ),
             pw.Divider(),
           ],
         ),
@@ -190,7 +187,9 @@ class ReportService {
               style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 11),
             ),
           ),
-          pw.Expanded(child: pw.Text(value, style: const pw.TextStyle(fontSize: 11))),
+          pw.Expanded(
+            child: pw.Text(value, style: const pw.TextStyle(fontSize: 11)),
+          ),
         ],
       ),
     );
@@ -236,18 +235,12 @@ class ReportService {
             _idRow('Payment mode', paymentMode),
             if (transactionRef != null && transactionRef.isNotEmpty)
               _idRow('Reference', transactionRef),
-            _idRow(
-              'Paid on',
-              DateFormat('d MMM yyyy, h:mm a').format(paidAt),
-            ),
+            _idRow('Paid on', DateFormat('d MMM yyyy, h:mm a').format(paidAt)),
             _idRow('Recorded by', recordedBy),
             pw.Divider(),
             _idRow('Total fee due', money.format(totalDue)),
             _idRow('Total paid (incl. this receipt)', money.format(totalPaid)),
-            _idRow(
-              'Balance outstanding',
-              money.format(totalDue - totalPaid),
-            ),
+            _idRow('Balance outstanding', money.format(totalDue - totalPaid)),
           ],
         ),
       ),

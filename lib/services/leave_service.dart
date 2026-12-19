@@ -66,21 +66,16 @@ class LeaveService {
       orderBy: 'created_at',
       ascending: false,
     );
-    if (user.role == AppRole.principal ||
-        user.role == AppRole.administrator) {
+    if (user.role == AppRole.principal || user.role == AppRole.administrator) {
       return rows;
     }
     if (user.role == AppRole.student) {
-      return rows
-          .where((l) => l['applicant_user_id'] == user.id)
-          .toList();
+      return rows.where((l) => l['applicant_user_id'] == user.id).toList();
     }
     if (user.role == AppRole.parent) {
       final child = await AuthService.instance.childOfParent(user.id);
       if (child == null) return [];
-      return rows
-          .where((l) => l['applicant_user_id'] == child.userId)
-          .toList();
+      return rows.where((l) => l['applicant_user_id'] == child.userId).toList();
     }
     if (user.role == AppRole.hod && user.departmentId != null) {
       final deptId = user.departmentId!;
@@ -114,13 +109,9 @@ class LeaveService {
   /// HOD stage; Principal: requests at Principal stage).
   Future<List<Map<String, dynamic>>> pendingReviewsFor(User user) async {
     final visible = await leavesFor(user);
-    final pending = visible
-        .where((l) => l['status'] == 'pending')
-        .toList();
+    final pending = visible.where((l) => l['status'] == 'pending').toList();
     if (user.role == AppRole.principal) {
-      return pending
-          .where((l) => l['review_stage'] == 'principal')
-          .toList();
+      return pending.where((l) => l['review_stage'] == 'principal').toList();
     }
     if (user.role == AppRole.hod) {
       return pending.where((l) => l['review_stage'] == 'hod').toList();
@@ -162,8 +153,8 @@ class LeaveService {
     if (endDate.isBefore(startDate)) {
       throw ArgumentError('The end date must be on or after the start date.');
     }
-    final applicantType = applicant.role == AppRole.teacher ||
-            applicant.role == AppRole.hod
+    final applicantType =
+        applicant.role == AppRole.teacher || applicant.role == AppRole.hod
         ? 'teacher'
         : 'student';
     final row = await _db.insert('leave_applications', {
@@ -242,15 +233,8 @@ class LeaveService {
       recordType: 'leave_applications',
       recordId: leave['id'] as String,
       action: decision == 'approved' ? 'approve' : 'reject',
-      oldValue: {
-        'status': leave['status'],
-        'review_stage': stage,
-      },
-      newValue: {
-        'status': status,
-        'review_stage': nextStage,
-        'note': note,
-      },
+      oldValue: {'status': leave['status'], 'review_stage': stage},
+      newValue: {'status': status, 'review_stage': nextStage, 'note': note},
     );
     if (auditId == null) {
       throw StateError('Review saved but the audit log failed.');
@@ -273,10 +257,7 @@ class LeaveService {
       recordType: 'leave_applications',
       recordId: leave['id'] as String,
       action: 'delete',
-      oldValue: {
-        'leave_type': leave['leave_type'],
-        'status': leave['status'],
-      },
+      oldValue: {'leave_type': leave['leave_type'], 'status': leave['status']},
       reason: 'Cancelled by applicant',
     );
     if (auditId == null) {

@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
+import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../services/event_service.dart';
 import '../../widgets/app_shell.dart';
@@ -43,10 +44,28 @@ class _EventsPageState extends ConsumerState<EventsPage> {
 
   bool get _isStaff {
     final role = _user?.role;
-    return role == AppRole.teacher ||
-        role == AppRole.hod ||
-        role == AppRole.principal ||
-        role == AppRole.administrator;
+    return role != null && AuthService.isStaff(role);
+  }
+
+  /// Principal / Administrator / HOD create, edit and delete events;
+  /// teacher and student are view-only (registering to attend is
+  /// participation, not event management); parent has no access.
+  bool get _canWrite {
+    final role = _user?.role;
+    return role != null && AuthService.canWrite(role, AppModule.events);
+  }
+
+  bool get _canAccess {
+    final role = _user?.role;
+    return role != null && AuthService.canAccess(role, AppModule.events);
+  }
+
+  /// Defence in depth: write handlers re-check permission even though
+  /// their buttons are already hidden for read-only roles.
+  bool _guardWrite() {
+    if (_canWrite) return true;
+    _snack('You do not have permission to change events.', isError: true);
+    return false;
   }
 
   @override
@@ -62,6 +81,14 @@ class _EventsPageState extends ConsumerState<EventsPage> {
   }
 
   Future<void> _load() async {
+    if (!_canAccess) {
+      // Parent (events module denied): load nothing.
+      setState(() {
+        _loading = false;
+        _error = null;
+      });
+      return;
+    }
     setState(() {
       _loading = true;
       _error = null;
@@ -69,14 +96,18 @@ class _EventsPageState extends ConsumerState<EventsPage> {
     try {
       final user = _user;
       if (user == null) throw StateError('Not signed in.');
-      final events = await _service.eventsFor(user);
+      var events = await _service.eventsFor(user);
+      // Drafts are only for roles that manage events (principal /
+      // administrator / HOD); teacher and student see published only.
+      if (!_canWrite) {
+        events = events.where((e) => e['is_published'] == true).toList();
+      }
       final users = await _db.fetchAll('users');
       final myRegistered = <String, bool>{};
       final counts = <String, Map<String, int>>{};
       for (final e in events) {
         final id = e['id'] as String;
-        myRegistered[id] =
-            await _service.myRegistration(id, user.id) != null;
+        myRegistered[id] = await _service.myRegistration(id, user.id) != null;
         if (_isStaff) counts[id] = await _service.countsFor(id);
       }
       if (!mounted) return;
@@ -110,7 +141,9 @@ class _EventsPageState extends ConsumerState<EventsPage> {
           !venue.contains(query)) {
         return false;
       }
-      final starts = DateTime.parse(e['starts_at'] as String);
+      final starts =
+          DateTime.tryParse(e['starts_at'] as String? ?? '') ??
+          DateTime.fromMillisecondsSinceEpoch(0);
       switch (_filter) {
         case 'Upcoming':
           return starts.isAfter(now);
@@ -134,6 +167,13 @@ class _EventsPageState extends ConsumerState<EventsPage> {
         backgroundColor: isError ? AppTheme.error : AppTheme.textPrimary,
       ),
     );
+  }
+
+  String _formatDateTime(String? raw) {
+    final parsed = DateTime.tryParse(raw ?? '');
+    return parsed == null
+        ? 'Date to be announced'
+        : DateFormat('d MMM yyyy, h:mm a').format(parsed);
   }
 
   Future<bool> _confirm(String title, String message) async {
@@ -172,36 +212,35 @@ class _EventsPageState extends ConsumerState<EventsPage> {
     }
   }
 
-  bool _canManageEvent(Map<String, dynamic> event) {
-    final user = _user;
-    if (user == null) return false;
-    if (user.role == AppRole.principal ||
-        user.role == AppRole.administrator) {
-      return true;
-    }
-    return event['organised_by'] == user.id ||
-        event['coordinator_user_id'] == user.id;
-  }
+  /// Only principal / administrator / HOD manage an event (publish,
+  /// attendance, photos, delete). Being organiser/coordinator does not
+  /// grant a teacher or student write access.
+  bool _canManageEvent(Map<String, dynamic> _) => _canWrite;
 
   // ------------------------------------------------------------------
   // Create event
   // ------------------------------------------------------------------
 
   Future<void> _showCreateDialog() async {
+    if (!_guardWrite()) return;
     final user = _user;
     if (user == null) return;
+    // Coordinator must be a staff member, not any user row.
+    final coordinators = _users.where((u) {
+      final role = AppRole.fromString(u['role'] as String? ?? '');
+      return AuthService.isStaff(role);
+    }).toList();
     final titleController = TextEditingController();
     final descController = TextEditingController();
     final venueController = TextEditingController();
     final formKey = GlobalKey<FormState>();
     String eventType = 'cultural';
-    String? coordinatorId = _users.isEmpty
-        ? null
-        : _users.first['id'] as String;
+    String? coordinatorId = coordinators.any((u) => u['id'] == user.id)
+        ? user.id
+        : (coordinators.isEmpty ? null : coordinators.first['id'] as String);
+    String? formError;
     DateTime startsAt = DateTime.now().add(const Duration(days: 7));
-    DateTime endsAt = DateTime.now().add(
-      const Duration(days: 7, hours: 3),
-    );
+    DateTime endsAt = DateTime.now().add(const Duration(days: 7, hours: 3));
     var publishNow = true;
     var saving = false;
 
@@ -248,9 +287,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                   const SizedBox(height: 12),
                   TextFormField(
                     controller: descController,
-                    decoration: const InputDecoration(
-                      labelText: 'Description',
-                    ),
+                    decoration: const InputDecoration(labelText: 'Description'),
                     maxLines: 3,
                   ),
                   const SizedBox(height: 12),
@@ -258,10 +295,19 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                     initialValue: eventType,
                     decoration: const InputDecoration(labelText: 'Type'),
                     items: const [
-                      DropdownMenuItem(value: 'cultural', child: Text('Cultural')),
-                      DropdownMenuItem(value: 'academic', child: Text('Academic')),
+                      DropdownMenuItem(
+                        value: 'cultural',
+                        child: Text('Cultural'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'academic',
+                        child: Text('Academic'),
+                      ),
                       DropdownMenuItem(value: 'sports', child: Text('Sports')),
-                      DropdownMenuItem(value: 'workshop', child: Text('Workshop')),
+                      DropdownMenuItem(
+                        value: 'workshop',
+                        child: Text('Workshop'),
+                      ),
                       DropdownMenuItem(value: 'other', child: Text('Other')),
                     ],
                     onChanged: (v) =>
@@ -273,21 +319,30 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                     decoration: const InputDecoration(labelText: 'Venue'),
                   ),
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: coordinatorId,
-                    decoration: const InputDecoration(
-                      labelText: 'Coordinator',
+                  if (coordinators.isEmpty)
+                    const Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        'No staff available as coordinator — '
+                        'add faculty first.',
+                        style: TextStyle(color: AppTheme.error),
+                      ),
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: coordinatorId,
+                      decoration: const InputDecoration(
+                        labelText: 'Coordinator',
+                      ),
+                      items: [
+                        for (final u in coordinators)
+                          DropdownMenuItem(
+                            value: u['id'] as String,
+                            child: Text(u['full_name'] as String),
+                          ),
+                      ],
+                      onChanged: (v) => setDialogState(() => coordinatorId = v),
                     ),
-                    items: [
-                      for (final u in _users)
-                        DropdownMenuItem(
-                          value: u['id'] as String,
-                          child: Text(u['full_name'] as String),
-                        ),
-                    ],
-                    onChanged: (v) =>
-                        setDialogState(() => coordinatorId = v),
-                  ),
                   const SizedBox(height: 12),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
@@ -330,6 +385,14 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                     value: publishNow,
                     onChanged: (v) => setDialogState(() => publishNow = v),
                   ),
+                  if (formError != null)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        formError!,
+                        style: const TextStyle(color: AppTheme.error),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -344,7 +407,24 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                   ? null
                   : () async {
                       if (!formKey.currentState!.validate()) return;
-                      setDialogState(() => saving = true);
+                      if (!_canWrite) {
+                        setDialogState(
+                          () => formError =
+                              'You do not have permission to create events.',
+                        );
+                        return;
+                      }
+                      if (!endsAt.isAfter(startsAt)) {
+                        setDialogState(
+                          () => formError =
+                              'End time must be after the start time.',
+                        );
+                        return;
+                      }
+                      setDialogState(() {
+                        saving = true;
+                        formError = null;
+                      });
                       try {
                         await _service.createEvent(
                           createdBy: user,
@@ -362,8 +442,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                         if (context.mounted) Navigator.of(context).pop(true);
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
-                        _snack('Could not create the event: $e',
-                            isError: true);
+                        _snack('Could not create the event: $e', isError: true);
                       }
                     },
               child: saving
@@ -425,8 +504,8 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                 style: const TextStyle(color: AppTheme.textSecondary),
               ),
               Text(
-                '${DateFormat('d MMM yyyy, h:mm a').format(DateTime.parse(event['starts_at'] as String))}'
-                '${event['ends_at'] == null ? '' : ' – ${DateFormat('d MMM yyyy, h:mm a').format(DateTime.parse(event['ends_at'] as String))}'}',
+                '${_formatDateTime(event['starts_at'] as String?)}'
+                '${event['ends_at'] == null ? '' : ' – ${_formatDateTime(event['ends_at'] as String?)}'}',
                 style: const TextStyle(color: AppTheme.textSecondary),
               ),
               Text(
@@ -465,12 +544,17 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                     contentPadding: EdgeInsets.zero,
                     title: Text(_userNames[r['user_id'] as String] ?? ''),
                     subtitle: Text(
-                      attendanceByUser[r['user_id'] as String] ??
-                          'Attendance not marked',
+                      // Attendance status is for managers and the
+                      // participant themselves only.
+                      canManage || r['user_id'] == user.id
+                          ? (attendanceByUser[r['user_id'] as String] ??
+                                'Attendance not marked')
+                          : 'Registered',
                     ),
                     trailing: canManage
                         ? TextButton(
                             onPressed: () async {
+                              if (!_guardWrite()) return;
                               final current =
                                   attendanceByUser[r['user_id'] as String];
                               try {
@@ -489,8 +573,10 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                                 await _load();
                                 await _showDetail(event);
                               } on Exception catch (e) {
-                                _snack('Could not mark attendance: $e',
-                                    isError: true);
+                                _snack(
+                                  'Could not mark attendance: $e',
+                                  isError: true,
+                                );
                               }
                             },
                             child: Text(
@@ -509,12 +595,10 @@ class _EventsPageState extends ConsumerState<EventsPage> {
           if (event['is_published'] != true && canManage)
             TextButton(
               onPressed: () async {
+                if (!_guardWrite()) return;
                 Navigator.of(context).pop();
                 try {
-                  await _service.publishEvent(
-                    event: event,
-                    publishedBy: user,
-                  );
+                  await _service.publishEvent(event: event, publishedBy: user);
                   _snack('Event published to the notice board.');
                   await _load();
                 } on Exception catch (e) {
@@ -526,6 +610,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
           if (canManage)
             TextButton(
               onPressed: () async {
+                if (!_guardWrite()) return;
                 Navigator.of(context).pop();
                 await _showAddPhotoDialog(event);
               },
@@ -534,6 +619,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
           if (canManage)
             TextButton(
               onPressed: () async {
+                if (!_guardWrite()) return;
                 Navigator.of(context).pop();
                 final csv = EventService.participationReportCsv(
                   event: event,
@@ -559,6 +645,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
           if (canManage)
             TextButton(
               onPressed: () async {
+                if (!_guardWrite()) return;
                 final confirmed = await _confirm(
                   'Delete event?',
                   'This deletes the event, its registrations and attendance records. This cannot be undone.',
@@ -579,7 +666,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                 style: TextStyle(color: AppTheme.error),
               ),
             ),
-          if (isRegistered)
+          if (isRegistered && _canAccess)
             TextButton(
               onPressed: () async {
                 Navigator.of(context).pop();
@@ -593,7 +680,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
               },
               child: const Text('Cancel registration'),
             )
-          else
+          else if (_canAccess)
             ElevatedButton(
               onPressed: () async {
                 Navigator.of(context).pop();
@@ -617,11 +704,10 @@ class _EventsPageState extends ConsumerState<EventsPage> {
   }
 
   Future<void> _showAddPhotoDialog(Map<String, dynamic> event) async {
+    if (!_guardWrite()) return;
     final user = _user;
     if (user == null) return;
-    final result = await FilePicker.platform.pickFiles(
-      type: FileType.image,
-    );
+    final result = await FilePicker.platform.pickFiles(type: FileType.image);
     if (result == null) return;
     try {
       await _service.addPhoto(
@@ -644,8 +730,10 @@ class _EventsPageState extends ConsumerState<EventsPage> {
       userId: user.id,
     );
     if (data == null) {
-      _snack('A certificate is available only after attendance is marked present.',
-          isError: true);
+      _snack(
+        'A certificate is available only after attendance is marked present.',
+        isError: true,
+      );
       return;
     }
     if (!mounted) return;
@@ -709,7 +797,7 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'held on ${DateFormat('d MMMM yyyy').format(DateTime.parse(eventRow['starts_at'] as String))}'
+                      'held on ${DateFormat('d MMMM yyyy').format(DateTime.tryParse(eventRow['starts_at'] as String? ?? '') ?? DateTime.now())}'
                       '${eventRow['venue'] != null ? ' at ${eventRow['venue']}' : ''}.',
                       textAlign: TextAlign.center,
                       style: const TextStyle(color: AppTheme.textSecondary),
@@ -735,12 +823,27 @@ class _EventsPageState extends ConsumerState<EventsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final filters = _isStaff
+    if (!_canAccess) {
+      return const AppShell(
+        title: 'Events',
+        body: Center(
+          child: Padding(
+            padding: AppTheme.pagePadding,
+            child: Text(
+              'You do not have access to events.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: AppTheme.textSecondary),
+            ),
+          ),
+        ),
+      );
+    }
+    final filters = _canWrite
         ? const ['All', 'Upcoming', 'Past', 'Registered', 'Drafts']
         : const ['All', 'Upcoming', 'Past', 'Registered'];
     return AppShell(
       title: 'Events',
-      floatingActionButton: _isStaff
+      floatingActionButton: _canWrite
           ? FloatingActionButton(
               onPressed: _showCreateDialog,
               tooltip: 'New event',
@@ -809,13 +912,14 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                       onRefresh: _load,
                       child: ListView.separated(
                         itemCount: _filtered.length,
-                        separatorBuilder: (_, _) =>
-                            const SizedBox(height: 12),
+                        separatorBuilder: (_, _) => const SizedBox(height: 12),
                         itemBuilder: (context, index) {
                           final e = _filtered[index];
-                          final starts = DateTime.parse(
-                            e['starts_at'] as String,
-                          );
+                          final starts =
+                              DateTime.tryParse(
+                                e['starts_at'] as String? ?? '',
+                              ) ??
+                              DateTime.fromMillisecondsSinceEpoch(0);
                           final counts = _counts[e['id'] as String];
                           return AppTheme.card(
                             child: InkWell(
@@ -828,9 +932,9 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                                       Expanded(
                                         child: Text(
                                           e['title'] as String? ?? '',
-                                          style: Theme.of(
-                                            context,
-                                          ).textTheme.titleMedium,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .titleMedium,
                                         ),
                                       ),
                                       AppTheme.statusChip(
@@ -851,9 +955,8 @@ class _EventsPageState extends ConsumerState<EventsPage> {
                                     ),
                                   ),
                                   Text(
-                                    DateFormat(
-                                      'd MMM yyyy, h:mm a',
-                                    ).format(starts),
+                                    DateFormat('d MMM yyyy, h:mm a')
+                                        .format(starts),
                                     style: const TextStyle(
                                       color: AppTheme.textSecondary,
                                     ),

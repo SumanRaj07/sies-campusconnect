@@ -90,20 +90,21 @@ class _NotesPageState extends ConsumerState<NotesPage> {
     return row?['semester_number'] as int?;
   }
 
+  /// Upload: principal, administrator, HOD, teacher.
+  /// Students view/download only; parents have no access.
   bool get _canPublish {
     final role = _user?.role;
-    return role == AppRole.teacher ||
-        role == AppRole.hod ||
-        role == AppRole.principal ||
-        role == AppRole.administrator;
+    return role != null && AuthService.canWrite(role, AppModule.notes);
   }
 
+  /// Delete: the uploader, or principal/administrator. (HODs and
+  /// teachers delete their own uploads; NotesService rejects an HOD
+  /// deleting someone else's note, so no such button is shown.)
   bool _canDelete(Map<String, dynamic> material) {
     final user = _user;
     if (user == null) return false;
     return material['uploaded_by'] == user.id ||
-        user.role == AppRole.administrator ||
-        user.role == AppRole.principal;
+        AuthService.canManage(user.role);
   }
 
   List<Map<String, dynamic>> get _filteredMaterials {
@@ -113,8 +114,7 @@ class _NotesPageState extends ConsumerState<NotesPage> {
     }
     if (_semesterNumber != null) {
       rows = rows.where((m) {
-        return _subjectSemester(m['subject_id'] as String?) ==
-            _semesterNumber;
+        return _subjectSemester(m['subject_id'] as String?) == _semesterNumber;
       }).toList();
     }
     if (_search.isNotEmpty) {
@@ -122,9 +122,7 @@ class _NotesPageState extends ConsumerState<NotesPage> {
       rows = rows.where((m) {
         final title = (m['title'] as String? ?? '').toLowerCase();
         final file = (m['file_name'] as String? ?? '').toLowerCase();
-        final subject = _subjectLabel(
-          m['subject_id'] as String?,
-        ).toLowerCase();
+        final subject = _subjectLabel(m['subject_id'] as String?).toLowerCase();
         return title.contains(q) || file.contains(q) || subject.contains(q);
       }).toList();
     }
@@ -169,6 +167,13 @@ class _NotesPageState extends ConsumerState<NotesPage> {
   Future<void> _uploadNote() async {
     final user = _user;
     if (user == null) return;
+    if (!_canPublish) {
+      _showMessage(
+        'You do not have permission to upload notes.',
+        isError: true,
+      );
+      return;
+    }
     final titleController = TextEditingController();
     final descController = TextEditingController();
     String? subjectId;
@@ -186,9 +191,7 @@ class _NotesPageState extends ConsumerState<NotesPage> {
                 children: [
                   TextFormField(
                     controller: titleController,
-                    decoration: const InputDecoration(
-                      labelText: 'Title',
-                    ),
+                    decoration: const InputDecoration(labelText: 'Title'),
                     validator: (v) => (v == null || v.trim().isEmpty)
                         ? 'Enter a title.'
                         : null,
@@ -219,6 +222,15 @@ class _NotesPageState extends ConsumerState<NotesPage> {
                     ],
                     onChanged: (v) => setDialogState(() => subjectId = v),
                   ),
+                  if (_subjects.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 8),
+                      child: Text(
+                        'No subjects found, so this note will be '
+                        'uploaded as General.',
+                        style: TextStyle(color: AppTheme.textSecondary),
+                      ),
+                    ),
                   const SizedBox(height: 12),
                   const Text(
                     'Next, pick a file: PDF, DOC, DOCX, PPT or an image.',
@@ -251,9 +263,7 @@ class _NotesPageState extends ConsumerState<NotesPage> {
       await _service.uploadNote(
         uploadedBy: user,
         title: titleController.text,
-        description: descController.text.isEmpty
-            ? null
-            : descController.text,
+        description: descController.text.isEmpty ? null : descController.text,
         subjectId: subjectId,
       );
       _showMessage('Note uploaded.');
@@ -270,6 +280,10 @@ class _NotesPageState extends ConsumerState<NotesPage> {
   Future<void> _downloadNote(Map<String, dynamic> material) async {
     final user = _user;
     if (user == null) return;
+    if (!AuthService.canAccess(user.role, AppModule.notes)) {
+      _showMessage('You do not have access to Notes Sharing.', isError: true);
+      return;
+    }
     try {
       final saved = await _service.downloadNote(
         downloadedBy: user,
@@ -295,10 +309,18 @@ class _NotesPageState extends ConsumerState<NotesPage> {
   Future<void> _deleteNote(Map<String, dynamic> material) async {
     final user = _user;
     if (user == null) return;
+    if (!_canDelete(material)) {
+      _showMessage(
+        'Only the uploader, Principal or Administrator can delete '
+        'this note.',
+        isError: true,
+      );
+      return;
+    }
     final ok = await _confirm(
       'Delete note',
       'Delete "${material['title']}"? Outdated notes should be removed, '
-      'but this cannot be undone.',
+          'but this cannot be undone.',
     );
     if (!ok) return;
     try {
@@ -448,15 +470,26 @@ class _NotesPageState extends ConsumerState<NotesPage> {
                             ),
                           ],
                         ),
+                        if (_subjects.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.only(top: 8),
+                            child: Text(
+                              'No subjects found, so notes cannot be '
+                              'filtered by subject yet.',
+                              style: TextStyle(color: AppTheme.textSecondary),
+                            ),
+                          ),
                       ],
                     ),
                   ),
                   const SizedBox(height: 12),
                   if (_filteredMaterials.isEmpty)
                     AppTheme.card(
-                      child: const Text(
-                        'No notes match the current filters.',
-                        style: TextStyle(color: AppTheme.textSecondary),
+                      child: Text(
+                        _materials.isEmpty
+                            ? 'No notes have been uploaded yet.'
+                            : 'No notes match the current filters.',
+                        style: const TextStyle(color: AppTheme.textSecondary),
                       ),
                     ),
                   for (final material in _filteredMaterials)

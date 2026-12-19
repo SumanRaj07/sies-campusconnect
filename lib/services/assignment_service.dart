@@ -36,8 +36,7 @@ class AssignmentService {
       orderBy: 'due_at',
       ascending: false,
     );
-    if (user.role == AppRole.principal ||
-        user.role == AppRole.administrator) {
+    if (user.role == AppRole.principal || user.role == AppRole.administrator) {
       return rows;
     }
     final subjects = await _db.fetchAll('subjects');
@@ -60,8 +59,7 @@ class AssignmentService {
     final deptId = user.departmentId;
     return rows.where((a) {
       if (a['created_by'] == user.id) return true;
-      return deptId != null &&
-          subjectDept[a['subject_id'] as String] == deptId;
+      return deptId != null && subjectDept[a['subject_id'] as String] == deptId;
     }).toList();
   }
 
@@ -125,9 +123,7 @@ class AssignmentService {
   /// Counts for an assignment report, computed from real records.
   Future<Map<String, int>> countsFor(String assignmentId) async {
     final submissions = await submissionsFor(assignmentId);
-    final graded = submissions
-        .where((s) => s['marks_obtained'] != null)
-        .length;
+    final graded = submissions.where((s) => s['marks_obtained'] != null).length;
     final assignment = await _db.fetchById('assignments', assignmentId);
     var pending = 0;
     if (assignment != null) {

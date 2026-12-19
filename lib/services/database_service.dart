@@ -276,9 +276,7 @@ class DatabaseService extends ChangeNotifier {
       }
     }
     await prefs.setString(_kPendingOps, jsonEncode(remaining));
-    _setSyncStatus(
-      remaining.isEmpty ? SyncStatus.synced : SyncStatus.pending,
-    );
+    _setSyncStatus(remaining.isEmpty ? SyncStatus.synced : SyncStatus.pending);
     return synced;
   }
 
@@ -295,9 +293,7 @@ class DatabaseService extends ChangeNotifier {
       _demoTables = decoded.map(
         (k, v) => MapEntry(
           k,
-          (v as List)
-              .map((e) => Map<String, dynamic>.from(e as Map))
-              .toList(),
+          (v as List).map((e) => Map<String, dynamic>.from(e as Map)).toList(),
         ),
       );
     } else {

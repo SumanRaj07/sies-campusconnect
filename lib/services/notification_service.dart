@@ -115,7 +115,7 @@ class NotificationService extends ChangeNotifier {
         if (n == null) return;
         _incoming.add(
           AppNotification(
-            id: 'fcm-${DateTime.now().millisecondsSinceEpoch}',
+            id: newUuid(),
             userId: '',
             title: n.title ?? '',
             body: n.body ?? '',
@@ -189,11 +189,9 @@ class NotificationService extends ChangeNotifier {
 
   Future<void> markRead(String notificationId) async {
     try {
-      await DatabaseService.instance.update(
-        'notifications',
-        notificationId,
-        {'is_read': true},
-      );
+      await DatabaseService.instance.update('notifications', notificationId, {
+        'is_read': true,
+      });
     } on Exception {
       // Mirror-only fallback: flip the flag locally.
       final prefs = await SharedPreferences.getInstance();

@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
 import 'audit_service.dart';
+import 'auth_service.dart';
 import 'database_service.dart';
 
 /// Notice categories. Stored lowercase in `notices.category`; the seed
@@ -122,10 +123,7 @@ class NoticeService {
   // ------------------------------------------------------------------
 
   Future<List<Map<String, dynamic>>> targetsFor(String noticeId) {
-    return _db.fetchAll(
-      'notice_targets',
-      equals: {'notice_id': noticeId},
-    );
+    return _db.fetchAll('notice_targets', equals: {'notice_id': noticeId});
   }
 
   Future<Map<String, List<Map<String, dynamic>>>> allTargets() async {
@@ -141,7 +139,9 @@ class NoticeService {
   /// Notices visible to [user], pinned first then newest first.
   /// Expired notices are hidden from students and parents, but stay
   /// visible (marked expired) to staff so they can be renewed or
-  /// deleted.
+  /// deleted. The author and principal/administrator always see a
+  /// notice (so they can manage it); everyone else only sees notices
+  /// actually addressed to them.
   Future<List<Map<String, dynamic>>> noticesForUser(
     User user, {
     Student? student,
@@ -155,14 +155,14 @@ class NoticeService {
     final visible = <Map<String, dynamic>>[];
     for (final notice in notices) {
       final expired = isExpired(notice);
-      final isStaff =
-          user.role == AppRole.principal ||
-          user.role == AppRole.administrator ||
-          user.role == AppRole.hod ||
-          user.role == AppRole.teacher;
+      final isStaff = AuthService.isStaff(user.role);
+      final canManage =
+          AuthService.canManage(user.role) ||
+          notice['author_user_id'] == user.id;
       if (expired && !isStaff) continue;
       final noticeTargets = targets[notice['id'] as String] ?? [];
-      if (!isVisible(notice, noticeTargets, user, student: student)) {
+      if (!canManage &&
+          !isVisible(notice, noticeTargets, user, student: student)) {
         continue;
       }
       visible.add({...notice, 'is_expired': expired});
@@ -214,8 +214,38 @@ class NoticeService {
     return {
       'attachment_name': file.name,
       'attachment_size_bytes': file.size,
-      'attachment_url': storedPath.isEmpty ? 'local://${file.name}' : storedPath,
+      'attachment_url': storedPath.isEmpty
+          ? 'local://${file.name}'
+          : storedPath,
     };
+  }
+
+  // ------------------------------------------------------------------
+  // Authorization
+  // ------------------------------------------------------------------
+
+  /// Only staff may publish notices; students and parents are view-only.
+  void _requireStaff(User user, String action) {
+    if (!AuthService.isStaff(user.role)) {
+      throw StateError(
+        'Only staff can $action notices. Your role (${user.role.label}) '
+        'can only view notices.',
+      );
+    }
+  }
+
+  /// Only the author, principal or administrator may change a notice.
+  void _requireCanManageNotice(
+    User user,
+    Map<String, dynamic> notice,
+    String action,
+  ) {
+    if (AuthService.canManage(user.role)) return;
+    if (notice['author_user_id'] == user.id) return;
+    throw StateError(
+      'You can only $action your own notices. This notice belongs to '
+      'someone else.',
+    );
   }
 
   Future<Map<String, dynamic>> createNotice({
@@ -228,6 +258,7 @@ class NoticeService {
     List<Map<String, String>> targets = const [],
     Map<String, dynamic>? attachment,
   }) async {
+    _requireStaff(author, 'publish');
     if (title.trim().isEmpty) throw StateError('Notice title is required.');
     if (body.trim().isEmpty) throw StateError('Notice text is required.');
     if (!NoticeCategory.all.contains(category)) {
@@ -275,6 +306,7 @@ class NoticeService {
   }) async {
     final current = await _db.fetchById('notices', noticeId);
     if (current == null) throw StateError('Notice not found.');
+    _requireCanManageNotice(updatedBy, current, 'edit');
     final saved = await _db.update('notices', noticeId, changes);
     if (targets != null) {
       final old = await targetsFor(noticeId);
@@ -306,6 +338,7 @@ class NoticeService {
   }) async {
     final current = await _db.fetchById('notices', noticeId);
     if (current == null) throw StateError('Notice not found.');
+    _requireCanManageNotice(deletedBy, current, 'delete');
     final targets = await targetsFor(noticeId);
     for (final t in targets) {
       await _db.delete('notice_targets', t['id'] as String);
@@ -327,6 +360,7 @@ class NoticeService {
   }) async {
     final current = await _db.fetchById('notices', noticeId);
     if (current == null) throw StateError('Notice not found.');
+    _requireCanManageNotice(updatedBy, current, 'pin or unpin');
     await _db.update('notices', noticeId, {'is_pinned': pinned});
     await _audit.logChange(
       user: updatedBy,

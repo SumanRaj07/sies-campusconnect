@@ -37,10 +37,10 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
   List<Map<String, dynamic>> _feeStructures = [];
 
   User get _user => AuthService.instance.currentUser!;
-  bool get _canManage =>
-      _user.role == AppRole.principal ||
-      _user.role == AppRole.administrator;
-  bool get _canEdit => _user.role == AppRole.principal || _canManage;
+
+  /// Principal, administrator and HOD manage admissions.
+  bool get _canManage => AuthService.canWrite(_user.role, AppModule.admissions);
+  bool get _canEdit => _canManage;
 
   @override
   void initState() {
@@ -86,6 +86,14 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
 
   List<Map<String, dynamic>> get _filtered {
     var rows = _applications.where((r) => r['is_deleted'] != true).toList();
+    if (_user.role == AppRole.hod && _user.departmentId != null) {
+      // HOD sees only applications for courses in their department.
+      final deptCourseIds = _courses
+          .where((c) => c['department_id'] == _user.departmentId)
+          .map((c) => c['id'] as String)
+          .toSet();
+      rows = rows.where((r) => deptCourseIds.contains(r['course_id'])).toList();
+    }
     if (_statusFilter != null) {
       rows = rows.where((r) => r['status'] == _statusFilter).toList();
     }
@@ -93,7 +101,9 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
       rows = rows.where((r) => r['course_id'] == _courseFilter).toList();
     }
     if (_query.isNotEmpty) {
-      rows = rows.where((r) => AdmissionService.matchesQuery(r, _query)).toList();
+      rows = rows
+          .where((r) => AdmissionService.matchesQuery(r, _query))
+          .toList();
     }
     return rows;
   }
@@ -113,7 +123,9 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
   }
 
   double? _courseFee(String courseId) {
-    final row = _feeStructures.where((f) => f['course_id'] == courseId).toList();
+    final row = _feeStructures
+        .where((f) => f['course_id'] == courseId)
+        .toList();
     if (row.isEmpty) return null;
     final total = row.first['total_fee'];
     return total is num ? total.toDouble() : null;
@@ -151,6 +163,7 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
   }
 
   Future<void> _openForm({Map<String, dynamic>? existing}) async {
+    if (!_canManage) return;
     final saved = await showDialog<bool>(
       context: context,
       builder: (context) => _AdmissionFormDialog(
@@ -166,6 +179,7 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
     Map<String, dynamic> application,
     String toStatus,
   ) async {
+    if (!_canManage) return;
     final note = await showDialog<String>(
       context: context,
       builder: (context) {
@@ -210,6 +224,7 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
   }
 
   Future<void> _createAccount(Map<String, dynamic> application) async {
+    if (!_canManage) return;
     final picked = await showDialog<(String, int, String?)>(
       context: context,
       builder: (context) {
@@ -225,26 +240,39 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
             builder: (context, setDialogState) => Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                DropdownButtonFormField<String>(
-                  initialValue: divisionId,
-                  hint: const Text('Division'),
-                  items: divisionsForCourse
-                      .map(
-                        (d) => DropdownMenuItem<String>(
-                          value: d['id'] as String,
-                          child: Text('Division ${d['name']}'),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (v) => setDialogState(() => divisionId = v),
-                ),
+                if (divisionsForCourse.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Text(
+                      'No divisions exist for this course yet — add a '
+                      'division first, then create the account.',
+                      style: TextStyle(color: AppTheme.error),
+                    ),
+                  )
+                else
+                  DropdownButtonFormField<String>(
+                    initialValue: divisionId,
+                    hint: const Text('Division'),
+                    items: divisionsForCourse
+                        .map(
+                          (d) => DropdownMenuItem<String>(
+                            value: d['id'] as String,
+                            child: Text('Division ${d['name']}'),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setDialogState(() => divisionId = v),
+                  ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<int>(
                   initialValue: semester,
                   decoration: const InputDecoration(labelText: 'Semester'),
                   items: [1, 2, 3, 4, 5, 6]
                       .map(
-                        (n) => DropdownMenuItem(value: n, child: Text('Semester $n')),
+                        (n) => DropdownMenuItem(
+                          value: n,
+                          child: Text('Semester $n'),
+                        ),
                       )
                       .toList(),
                   onChanged: (v) => setDialogState(() => semester = v ?? 1),
@@ -253,8 +281,7 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
                 TextField(
                   decoration: const InputDecoration(
                     labelText: 'Initial password (optional, min 8 characters)',
-                    helperText:
-                        'If set, the student can sign in with it right away (demo mode).',
+                    helperText: 'If set, the student can sign in with it right away (demo mode).',
                   ),
                   obscureText: true,
                   onChanged: (v) => password = v,
@@ -271,7 +298,11 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
               onPressed: () => Navigator.of(context).pop(
                 divisionId == null
                     ? null
-                    : (divisionId!, semester, password.isEmpty ? null : password),
+                    : (
+                        divisionId!,
+                        semester,
+                        password.isEmpty ? null : password,
+                      ),
               ),
               child: const Text('Create account'),
             ),
@@ -300,10 +331,11 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
   }
 
   Future<void> _archive(Map<String, dynamic> application) async {
+    if (!_canManage) return;
     final ok = await _confirm(
       'Archive application',
       'Archive the application from ${application['applicant_name']}? '
-      'The record is kept and can be restored from the Admin page.',
+          'The record is kept and can be restored from the Admin page.',
     );
     if (!ok) return;
     try {
@@ -322,7 +354,8 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
     final status = application['status'] as String? ?? 'applied';
     final stageIndex = AdmissionService.workflowStages.indexOf(status);
     final fee = _courseFee(application['course_id'] as String);
-    final documents = (application['documents'] as List?)
+    final documents =
+        (application['documents'] as List?)
             ?.map((d) => d.toString())
             .toList() ??
         const [];
@@ -350,7 +383,10 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
                 'Applied',
                 _formatDate(application['applied_at'] as String?),
               ),
-              _detail('Guardian', application['guardian_name'] as String? ?? '—'),
+              _detail(
+                'Guardian',
+                application['guardian_name'] as String? ?? '—',
+              ),
               _detail(
                 'Guardian phone',
                 application['guardian_phone'] as String? ?? '—',
@@ -388,19 +424,19 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
                       status == 'rejected'
                           ? Icons.cancel_outlined
                           : i <= stageIndex || status == 'enrolled'
-                              ? Icons.check_circle
-                              : Icons.radio_button_unchecked,
+                          ? Icons.check_circle
+                          : Icons.radio_button_unchecked,
                       size: 18,
                       color: status == 'rejected'
                           ? AppTheme.error
                           : i <= stageIndex || status == 'enrolled'
-                              ? AppTheme.success
-                              : AppTheme.textSecondary,
+                          ? AppTheme.success
+                          : AppTheme.textSecondary,
                     ),
                     const SizedBox(width: 8),
                     Text(
-                      AdmissionService.statusLabels[
-                              AdmissionService.workflowStages[i]] ??
+                      AdmissionService.statusLabels[AdmissionService
+                              .workflowStages[i]] ??
                           AdmissionService.workflowStages[i],
                     ),
                   ],
@@ -413,7 +449,8 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
                     style: TextStyle(color: AppTheme.error),
                   ),
                 ),
-              if (fee != null && (status == 'fee_payment' || status == 'enrolled'))
+              if (fee != null &&
+                  (status == 'fee_payment' || status == 'enrolled'))
                 Padding(
                   padding: const EdgeInsets.only(top: 12),
                   child: AppTheme.card(
@@ -428,9 +465,7 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
                           'Total course fee: Rs ${NumberFormat('#,##0.00').format(fee)}. '
                           'Payable at the accounts office before the student '
                           'account is activated.',
-                          style: const TextStyle(
-                            color: AppTheme.textSecondary,
-                          ),
+                          style: const TextStyle(color: AppTheme.textSecondary),
                         ),
                       ],
                     ),
@@ -522,228 +557,227 @@ class _AdmissionsPageState extends State<AdmissionsPage> {
     final counts = _statusCounts;
     return AppShell(
       title: 'Admissions',
-      floatingActionButton: FloatingActionButton(
-        onPressed: () => _openForm(),
-        tooltip: 'New application',
-        child: const Icon(Icons.add),
-      ),
+      floatingActionButton: _canManage
+          ? FloatingActionButton(
+              onPressed: () => _openForm(),
+              tooltip: 'New application',
+              child: const Icon(Icons.add),
+            )
+          : null,
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: AppTheme.pagePadding,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
+          ? Center(
+              child: Padding(
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: _load,
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final entry
+                              in AdmissionService.statusLabels.entries)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: AppTheme.card(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
+                                ),
+                                child: Column(
+                                  children: [
+                                    Text(
+                                      '${counts[entry.key] ?? 0}',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .titleLarge,
+                                    ),
+                                    Text(
+                                      entry.value,
+                                      style: const TextStyle(
+                                        color: AppTheme.textSecondary,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _searchController,
+                      decoration: const InputDecoration(
+                        hintText: 'Search applicant, email or application no.',
+                        prefixIcon: Icon(Icons.search),
+                      ),
+                      onChanged: (v) => setState(() => _query = v),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
                       children: [
-                        Text(
-                          _error!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: AppTheme.error),
+                        Expanded(
+                          child: DropdownButtonFormField<String>(
+                            initialValue: _statusFilter,
+                            decoration: const InputDecoration(
+                              labelText: 'Status',
+                            ),
+                            items: [
+                              const DropdownMenuItem<String>(
+                                child: Text('All statuses'),
+                              ),
+                              ...AdmissionService.statusLabels.entries.map(
+                                (e) => DropdownMenuItem<String>(
+                                  value: e.key,
+                                  child: Text(e.value),
+                                ),
+                              ),
+                            ],
+                            onChanged: (v) => setState(() => _statusFilter = v),
+                          ),
                         ),
-                        const SizedBox(height: 12),
-                        ElevatedButton(
-                          onPressed: _load,
-                          child: const Text('Retry'),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: DropdownButtonFormField<String>(
+                            initialValue: _courseFilter,
+                            decoration: const InputDecoration(
+                              labelText: 'Course',
+                            ),
+                            items: [
+                              const DropdownMenuItem<String>(
+                                child: Text('All courses'),
+                              ),
+                              ..._courses.map(
+                                (c) => DropdownMenuItem<String>(
+                                  value: c['id'] as String,
+                                  child: Text(c['name'] as String),
+                                ),
+                              ),
+                            ],
+                            onChanged: (v) => setState(() => _courseFilter = v),
+                          ),
                         ),
                       ],
                     ),
-                  ),
-                )
-              : RefreshIndicator(
-                  onRefresh: _load,
-                  child: SingleChildScrollView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: AppTheme.pagePadding,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: [
-                              for (final entry
-                                  in AdmissionService.statusLabels.entries)
-                                Padding(
-                                  padding: const EdgeInsets.only(right: 8),
-                                  child: AppTheme.card(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                    child: Column(
-                                      children: [
-                                        Text(
-                                          '${counts[entry.key] ?? 0}',
-                                          style: Theme.of(
-                                            context,
-                                          ).textTheme.titleLarge,
+                    const SizedBox(height: 12),
+                    Text(
+                      '${rows.length} application(s)',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 8),
+                    if (rows.isEmpty)
+                      AppTheme.card(
+                        child: const Center(
+                          child: Padding(
+                            padding: EdgeInsets.all(24),
+                            child: Text(
+                              'No applications match the current filters.',
+                              style: TextStyle(color: AppTheme.textSecondary),
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      for (final row in rows)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: AppTheme.card(
+                            child: InkWell(
+                              onTap: () => _showDetails(row),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          row['applicant_name'] as String,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .titleMedium,
                                         ),
-                                        Text(
-                                          entry.value,
-                                          style: const TextStyle(
-                                            color: AppTheme.textSecondary,
-                                            fontSize: 12,
+                                      ),
+                                      AppTheme.statusChip(
+                                        AdmissionService
+                                                .statusLabels[row['status']
+                                                    as String? ??
+                                                'applied'] ??
+                                            'Submitted',
+                                        _statusColor(
+                                          row['status'] as String? ?? 'applied',
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    '${row['application_number'] ?? '—'} • '
+                                    '${_courseName(row['course_id'] as String)}',
+                                    style: const TextStyle(
+                                      color: AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                  Text(
+                                    '${row['email']} • Applied '
+                                    '${_formatDate(row['applied_at'] as String?)}',
+                                    style: const TextStyle(
+                                      color: AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                  if (_canManage)
+                                    Row(
+                                      children: [
+                                        const Spacer(),
+                                        TextButton(
+                                          onPressed: () => _showDetails(row),
+                                          child: const Text('Review'),
+                                        ),
+                                        TextButton(
+                                          onPressed: () => _archive(row),
+                                          child: const Text(
+                                            'Archive',
+                                            style: TextStyle(
+                                              color: AppTheme.error,
+                                            ),
                                           ),
                                         ),
                                       ],
                                     ),
-                                  ),
-                                ),
-                            ],
+                                ],
+                              ),
+                            ),
                           ),
                         ),
-                        const SizedBox(height: 12),
-                        TextField(
-                          controller: _searchController,
-                          decoration: const InputDecoration(
-                            hintText: 'Search applicant, email or application no.',
-                            prefixIcon: Icon(Icons.search),
-                          ),
-                          onChanged: (v) => setState(() => _query = v),
-                        ),
-                        const SizedBox(height: 12),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: DropdownButtonFormField<String>(
-                                initialValue: _statusFilter,
-                                decoration: const InputDecoration(
-                                  labelText: 'Status',
-                                ),
-                                items: [
-                                  const DropdownMenuItem<String>(
-                                    child: Text('All statuses'),
-                                  ),
-                                  ...AdmissionService.statusLabels.entries.map(
-                                    (e) => DropdownMenuItem<String>(
-                                      value: e.key,
-                                      child: Text(e.value),
-                                    ),
-                                  ),
-                                ],
-                                onChanged: (v) =>
-                                    setState(() => _statusFilter = v),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: DropdownButtonFormField<String>(
-                                initialValue: _courseFilter,
-                                decoration: const InputDecoration(
-                                  labelText: 'Course',
-                                ),
-                                items: [
-                                  const DropdownMenuItem<String>(
-                                    child: Text('All courses'),
-                                  ),
-                                  ..._courses.map(
-                                    (c) => DropdownMenuItem<String>(
-                                      value: c['id'] as String,
-                                      child: Text(c['name'] as String),
-                                    ),
-                                  ),
-                                ],
-                                onChanged: (v) =>
-                                    setState(() => _courseFilter = v),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          '${rows.length} application(s)',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 8),
-                        if (rows.isEmpty)
-                          AppTheme.card(
-                            child: const Center(
-                              child: Padding(
-                                padding: EdgeInsets.all(24),
-                                child: Text(
-                                  'No applications match the current filters.',
-                                  style: TextStyle(
-                                    color: AppTheme.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          for (final row in rows)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: AppTheme.card(
-                                child: InkWell(
-                                  onTap: () => _showDetails(row),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Row(
-                                        children: [
-                                          Expanded(
-                                            child: Text(
-                                              row['applicant_name'] as String,
-                                              style: Theme.of(
-                                                context,
-                                              ).textTheme.titleMedium,
-                                            ),
-                                          ),
-                                          AppTheme.statusChip(
-                                            AdmissionService.statusLabels[
-                                                    row['status'] as String? ??
-                                                        'applied'] ??
-                                                'Submitted',
-                                            _statusColor(
-                                              row['status'] as String? ?? 'applied',
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                      const SizedBox(height: 4),
-                                      Text(
-                                        '${row['application_number'] ?? '—'} • '
-                                        '${_courseName(row['course_id'] as String)}',
-                                        style: const TextStyle(
-                                          color: AppTheme.textSecondary,
-                                        ),
-                                      ),
-                                      Text(
-                                        '${row['email']} • Applied '
-                                        '${_formatDate(row['applied_at'] as String?)}',
-                                        style: const TextStyle(
-                                          color: AppTheme.textSecondary,
-                                        ),
-                                      ),
-                                      if (_canManage)
-                                        Row(
-                                          children: [
-                                            const Spacer(),
-                                            TextButton(
-                                              onPressed: () => _showDetails(row),
-                                              child: const Text('Review'),
-                                            ),
-                                            TextButton(
-                                              onPressed: () => _archive(row),
-                                              child: const Text(
-                                                'Archive',
-                                                style: TextStyle(
-                                                  color: AppTheme.error,
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                      ],
-                    ),
-                  ),
+                  ],
                 ),
+              ),
+            ),
     );
   }
 }
@@ -801,10 +835,8 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
       text: e?['previous_percentage']?.toString() ?? '',
     );
     _courseId = e?['course_id'] as String?;
-    _documents = (e?['documents'] as List?)
-            ?.map((d) => d.toString())
-            .toList() ??
-        [];
+    _documents =
+        (e?['documents'] as List?)?.map((d) => d.toString()).toList() ?? [];
     _photoName = e?['photo_url'] as String?;
   }
 
@@ -838,10 +870,7 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
     );
     if (result == null) return;
     setState(() {
-      _documents = {
-        ..._documents,
-        ...result.files.map((f) => f.name),
-      }.toList();
+      _documents = {..._documents, ...result.files.map((f) => f.name)}.toList();
     });
   }
 
@@ -874,8 +903,12 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
           phone: _phone.text,
           courseId: _courseId!,
           guardianName: _guardianName.text.isEmpty ? null : _guardianName.text,
-          guardianPhone: _guardianPhone.text.isEmpty ? null : _guardianPhone.text,
-          previousSchool: _previousSchool.text.isEmpty ? null : _previousSchool.text,
+          guardianPhone: _guardianPhone.text.isEmpty
+              ? null
+              : _guardianPhone.text,
+          previousSchool: _previousSchool.text.isEmpty
+              ? null
+              : _previousSchool.text,
           previousPercentage: double.tryParse(_previousPercentage.text),
           documents: _documents,
           photoUrl: _photoName,
@@ -921,11 +954,16 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('Personal information', style: Theme.of(context).textTheme.titleMedium),
+              Text(
+                'Personal information',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
               const SizedBox(height: 8),
               TextFormField(
                 controller: _name,
-                decoration: const InputDecoration(labelText: 'Applicant name *'),
+                decoration: const InputDecoration(
+                  labelText: 'Applicant name *',
+                ),
                 validator: _required,
               ),
               const SizedBox(height: 12),
@@ -943,22 +981,36 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
                 keyboardType: TextInputType.phone,
               ),
               const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: _courseId,
-                decoration: const InputDecoration(labelText: 'Course *'),
-                items: widget.courses
-                    .map(
-                      (c) => DropdownMenuItem<String>(
-                        value: c['id'] as String,
-                        child: Text(c['name'] as String),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (v) => setState(() => _courseId = v),
-                validator: (v) => v == null ? 'Required' : null,
-              ),
+              if (widget.courses.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text(
+                    'No courses available — add courses first, then '
+                    'submit the application.',
+                    style: TextStyle(color: AppTheme.error),
+                  ),
+                )
+              else
+                DropdownButtonFormField<String>(
+                  initialValue: _courseId,
+                  decoration: const InputDecoration(labelText: 'Course *'),
+                  hint: const Text('Select a course'),
+                  items: widget.courses
+                      .map(
+                        (c) => DropdownMenuItem<String>(
+                          value: c['id'] as String,
+                          child: Text(c['name'] as String),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) => setState(() => _courseId = v),
+                  validator: (v) => v == null ? 'Required' : null,
+                ),
               const SizedBox(height: 16),
-              Text('Parent / guardian', style: Theme.of(context).textTheme.titleMedium),
+              Text(
+                'Parent / guardian',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
               const SizedBox(height: 8),
               TextFormField(
                 controller: _guardianName,
@@ -971,7 +1023,10 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
                 keyboardType: TextInputType.phone,
               ),
               const SizedBox(height: 16),
-              Text('Academic history', style: Theme.of(context).textTheme.titleMedium),
+              Text(
+                'Academic history',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
               const SizedBox(height: 8),
               TextFormField(
                 controller: _previousSchool,
@@ -985,10 +1040,15 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
                 decoration: const InputDecoration(
                   labelText: 'Previous percentage (%)',
                 ),
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
               ),
               const SizedBox(height: 16),
-              Text('Documents & photograph', style: Theme.of(context).textTheme.titleMedium),
+              Text(
+                'Documents & photograph',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
               const SizedBox(height: 8),
               Row(
                 children: [
@@ -1031,7 +1091,10 @@ class _AdmissionFormDialogState extends State<_AdmissionFormDialog> {
               ),
               if (_saveError != null) ...[
                 const SizedBox(height: 12),
-                Text(_saveError!, style: const TextStyle(color: AppTheme.error)),
+                Text(
+                  _saveError!,
+                  style: const TextStyle(color: AppTheme.error),
+                ),
               ],
             ],
           ),

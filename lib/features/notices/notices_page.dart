@@ -95,10 +95,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
     final user = _user;
     if (user == null) return;
     try {
-      final notices = await _service.noticesForUser(
-        user,
-        student: _myStudent,
-      );
+      final notices = await _service.noticesForUser(user, student: _myStudent);
       final targets = await _service.allTargets();
       if (!mounted) return;
       setState(() {
@@ -125,21 +122,18 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
     return '${course?['code'] ?? ''} Div ${row['name']}';
   }
 
+  /// Staff may publish notices; students and parents are view-only.
   bool get _canPublish {
     final role = _user?.role;
-    return role == AppRole.principal ||
-        role == AppRole.administrator ||
-        role == AppRole.hod ||
-        role == AppRole.teacher;
+    return role != null && AuthService.canWrite(role, AppModule.notices);
   }
 
+  /// Only the author, principal or administrator may edit, delete or
+  /// pin a notice.
   bool _canManageNotice(Map<String, dynamic> notice) {
     final user = _user;
     if (user == null) return false;
-    if (user.role == AppRole.principal ||
-        user.role == AppRole.administrator) {
-      return true;
-    }
+    if (AuthService.canManage(user.role)) return true;
     return notice['author_user_id'] == user.id;
   }
 
@@ -183,9 +177,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
         case 'role':
           parts.add(AppRole.fromString(id).label);
         case 'department':
-          final dept = _departments
-              .where((d) => d['id'] == id)
-              .firstOrNull;
+          final dept = _departments.where((d) => d['id'] == id).firstOrNull;
           parts.add(dept?['name'] as String? ?? id);
         case 'course':
           final course = _courses.where((c) => c['id'] == id).firstOrNull;
@@ -253,7 +245,9 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
               Row(
                 children: [
                   AppTheme.statusChip(
-                    NoticeCategory.label(notice['category'] as String? ?? 'general'),
+                    NoticeCategory.label(
+                      notice['category'] as String? ?? 'general',
+                    ),
                     AppTheme.warning,
                   ),
                   if (notice['is_pinned'] == true) ...[
@@ -325,7 +319,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
 
   Future<void> _deleteNotice(Map<String, dynamic> notice) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_canManageNotice(notice)) return;
     final ok = await _confirm(
       'Delete notice',
       'Delete "${notice['title']}"? This cannot be undone.',
@@ -345,7 +339,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
 
   Future<void> _togglePin(Map<String, dynamic> notice) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_canManageNotice(notice)) return;
     try {
       await _service.setPinned(
         updatedBy: user,
@@ -360,15 +354,15 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
 
   Future<void> _openNoticeForm({Map<String, dynamic>? existing}) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_canPublish) return;
+    if (existing != null && !_canManageNotice(existing)) return;
     final titleController = TextEditingController(
       text: existing?['title'] as String? ?? '',
     );
     final bodyController = TextEditingController(
       text: existing?['body'] as String? ?? '',
     );
-    String category =
-        existing?['category'] as String? ?? 'general';
+    String category = existing?['category'] as String? ?? 'general';
     if (category == 'fees') category = 'fee';
     bool isPinned = existing?['is_pinned'] == true;
     DateTime? expiresAt;
@@ -441,9 +435,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                     const SizedBox(height: 12),
                     DropdownButtonFormField<String>(
                       initialValue: category,
-                      decoration: const InputDecoration(
-                        labelText: 'Category',
-                      ),
+                      decoration: const InputDecoration(labelText: 'Category'),
                       items: NoticeCategory.all
                           .map(
                             (c) => DropdownMenuItem(
@@ -452,9 +444,8 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                             ),
                           )
                           .toList(),
-                      onChanged: (v) => setDialogState(
-                        () => category = v ?? 'general',
-                      ),
+                      onChanged: (v) =>
+                          setDialogState(() => category = v ?? 'general'),
                     ),
                     const SizedBox(height: 12),
                     Row(
@@ -471,9 +462,8 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                             final picked = await showDatePicker(
                               context: context,
                               initialDate:
-                                  expiresAt ?? DateTime.now().add(
-                                    const Duration(days: 30),
-                                  ),
+                                  expiresAt ??
+                                  DateTime.now().add(const Duration(days: 30)),
                               firstDate: DateTime.now(),
                               lastDate: DateTime.now().add(
                                 const Duration(days: 365),
@@ -606,10 +596,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
     final targets = selectedTargets.map((key) {
       if (key == 'all') return {'type': 'all'};
       final split = key.indexOf(':');
-      return {
-        'type': key.substring(0, split),
-        'id': key.substring(split + 1),
-      };
+      return {'type': key.substring(0, split), 'id': key.substring(split + 1)};
     }).toList();
     try {
       if (existing == null) {
@@ -740,8 +727,7 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                               ),
                             ),
                           ],
-                          onChanged: (v) =>
-                              setState(() => _categoryFilter = v),
+                          onChanged: (v) => setState(() => _categoryFilter = v),
                         ),
                       ],
                     ),
@@ -823,11 +809,15 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                       'Has attachment',
                       style: TextStyle(color: AppTheme.textSecondary),
                     ),
-                  if (expired)
-                    AppTheme.statusChip('Expired', AppTheme.error),
+                  if (expired) AppTheme.statusChip('Expired', AppTheme.error),
                 ],
               ),
-              if (_canPublish) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Audience: ${_targetsSummary(notice['id'] as String)}',
+                style: const TextStyle(color: AppTheme.textSecondary),
+              ),
+              if (_canManageNotice(notice)) ...[
                 const SizedBox(height: 8),
                 Row(
                   children: [
@@ -837,11 +827,10 @@ class _NoticesPageState extends ConsumerState<NoticesPage> {
                         notice['is_pinned'] == true ? 'Unpin' : 'Pin',
                       ),
                     ),
-                    if (_canManageNotice(notice))
-                      TextButton(
-                        onPressed: () => _openNoticeForm(existing: notice),
-                        child: const Text('Edit'),
-                      ),
+                    TextButton(
+                      onPressed: () => _openNoticeForm(existing: notice),
+                      child: const Text('Edit'),
+                    ),
                   ],
                 ),
               ],

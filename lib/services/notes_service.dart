@@ -198,8 +198,10 @@ class NotesService {
     if (!isOwner &&
         deletedBy.role != AppRole.administrator &&
         deletedBy.role != AppRole.principal) {
-      throw StateError('Only the uploader or an administrator can delete '
-          'this note.');
+      throw StateError(
+        'Only the uploader or an administrator can delete '
+        'this note.',
+      );
     }
     await _db.delete('study_materials', materialId);
     final fileUrl = row['file_url'] as String? ?? '';

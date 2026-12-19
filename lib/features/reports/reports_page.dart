@@ -66,9 +66,66 @@ class _ReportsPageState extends State<ReportsPage> {
 
   User get _user => AuthService.instance.currentUser!;
 
+  /// Downloading (PDF/CSV export) is a write-side action: Principal,
+  /// Administrator and HOD only. Teachers, students and parents may
+  /// view their scoped report on screen but not export it.
+  bool get _canExport =>
+      AuthService.canManage(_user.role) || _user.role == AppRole.hod;
+
+  /// Report types each role may open. Directories, admissions, fees
+  /// (other people's), feedback summaries and logbooks are never
+  /// offered to roles denied those modules.
+  Map<String, String> get _allowedTypes {
+    const teacherTypes = {
+      'attendance',
+      'subject_attendance',
+      'monthly_attendance',
+      'low_attendance',
+      'examination_results',
+      'mark_sheets',
+      'syllabus_completion',
+      'faculty_feedback',
+      'event_attendance',
+      'assignment_submissions',
+      'faculty_logbook',
+    };
+    const studentTypes = {
+      'attendance',
+      'subject_attendance',
+      'monthly_attendance',
+      'examination_results',
+      'mark_sheets',
+      'syllabus_completion',
+      'fees',
+      'event_attendance',
+    };
+    const parentTypes = {
+      'attendance',
+      'subject_attendance',
+      'monthly_attendance',
+      'examination_results',
+      'mark_sheets',
+      'fees',
+    };
+    final allowed = switch (_user.role) {
+      AppRole.principal || AppRole.administrator || AppRole.hod => null,
+      AppRole.teacher => teacherTypes,
+      AppRole.student => studentTypes,
+      AppRole.parent => parentTypes,
+    };
+    if (allowed == null) return ReportService.reportTypes;
+    return {
+      for (final e in ReportService.reportTypes.entries)
+        if (allowed.contains(e.key)) e.key: e.value,
+    };
+  }
+
   @override
   void initState() {
     super.initState();
+    if (!_allowedTypes.containsKey(_type)) {
+      _type = _allowedTypes.keys.first;
+    }
     _load();
   }
 
@@ -79,32 +136,186 @@ class _ReportsPageState extends State<ReportsPage> {
     });
     try {
       final db = DatabaseService.instance;
-      final deptId = _user.role == AppRole.hod ? _user.departmentId : null;
-      final students = await StudentService.instance.listStudents(
+      final role = _user.role;
+      final manage = AuthService.canManage(role);
+      // HOD and Teacher are department-scoped; student/parent are
+      // scoped to their own / their child's record below.
+      final deptId = AuthService.isDepartmentScoped(role)
+          ? _user.departmentId
+          : null;
+      var students = await StudentService.instance.listStudents(
         departmentId: deptId,
       );
-      final teachers = await TeacherService.instance.listTeachers(
+      var teachers = await TeacherService.instance.listTeachers(
         departmentId: deptId,
       );
-      final departments = await db.fetchAll('departments');
-      final courses = await db.fetchAll('courses');
-      final divisions = await db.fetchAll('divisions');
-      final subjects = await db.fetchAll('subjects');
-      final attendance = await db.fetchAll('attendance_records');
+      var departments = await db.fetchAll('departments');
+      var courses = await db.fetchAll('courses');
+      var divisions = await db.fetchAll('divisions');
+      var subjects = await db.fetchAll('subjects');
+      var attendance = await db.fetchAll('attendance_records');
       final examinations = await db.fetchAll('examinations');
-      final results = await db.fetchAll('examination_results');
-      final admissions = await db.fetchAll('admissions');
-      final feeRows = await db.fetchAll('student_fees');
-      final events = await db.fetchAll('events');
-      final eventAttendance = await db.fetchAll('event_attendance');
-      final assignments = await db.fetchAll('assignments');
-      final submissions = await db.fetchAll('assignment_submissions');
-      final feedbackForms = await db.fetchAll('feedback_forms');
-      final feedbackResponses = await db.fetchAll('feedback_responses');
-      final logbook = await db.fetchAll('faculty_logbooks');
-      final syllabusUnits = await db.fetchAll('syllabus_units');
-      final syllabusTopics = await db.fetchAll('syllabus_topics');
-      final syllabusProgress = await db.fetchAll('syllabus_progress');
+      var results = await db.fetchAll('examination_results');
+      var admissions = await db.fetchAll('admissions');
+      var feeRows = await db.fetchAll('student_fees');
+      var events = await db.fetchAll('events');
+      var eventAttendance = await db.fetchAll('event_attendance');
+      var assignments = await db.fetchAll('assignments');
+      var submissions = await db.fetchAll('assignment_submissions');
+      var feedbackForms = await db.fetchAll('feedback_forms');
+      var feedbackResponses = await db.fetchAll('feedback_responses');
+      var logbook = await db.fetchAll('faculty_logbooks');
+      var syllabusUnits = await db.fetchAll('syllabus_units');
+      var syllabusTopics = await db.fetchAll('syllabus_topics');
+      var syllabusProgress = await db.fetchAll('syllabus_progress');
+
+      if (!manage) {
+        String? ownTeacherId;
+        if (role == AppRole.student) {
+          students = students.where((s) => s['user_id'] == _user.id).toList();
+          teachers = [];
+        } else if (role == AppRole.parent) {
+          final child = await AuthService.instance.childOfParent(_user.id);
+          students = child == null
+              ? []
+              : students.where((s) => s['id'] == child.id).toList();
+          teachers = [];
+        } else if (role == AppRole.teacher) {
+          final mine = teachers.where((t) => t['user_id'] == _user.id).toList();
+          ownTeacherId = mine.isEmpty ? null : mine.first['id'] as String;
+          // Only the teacher's own row is kept (for name lookups in
+          // their own feedback/logbook reports); no faculty directory.
+          teachers = mine;
+        }
+        if (AuthService.isDepartmentScoped(role) && deptId == null) {
+          // No department on the account: never fall back to
+          // college-wide data.
+          students = [];
+          if (role == AppRole.hod) teachers = [];
+        }
+
+        final studentIds = students.map((s) => s['id'] as String).toSet();
+        final deptCourseIds = courses
+            .where((c) => c['department_id'] == deptId)
+            .map((c) => c['id'] as String)
+            .toSet();
+        final ownCourseId = students.isEmpty
+            ? null
+            : students.first['course_id'] as String?;
+        final ownDivisionId = students.isEmpty
+            ? null
+            : students.first['division_id'] as String?;
+        final courseDept = {
+          for (final c in courses)
+            c['id'] as String: c['department_id'] as String?,
+        };
+        final subjectCourse = {
+          for (final sub in subjects)
+            sub['id'] as String: sub['course_id'] as String?,
+        };
+        bool subjectInScope(String? subjectId) {
+          final courseId = subjectCourse[subjectId];
+          if (courseId == null) return false;
+          if (AuthService.isDepartmentScoped(role)) {
+            return deptCourseIds.contains(courseId);
+          }
+          return courseId == ownCourseId;
+        }
+
+        attendance = attendance
+            .where((a) => studentIds.contains(a['student_id']))
+            .toList();
+        results = results
+            .where((r) => studentIds.contains(r['student_id']))
+            .toList();
+        feeRows = feeRows
+            .where((f) => studentIds.contains(f['student_id']))
+            .toList();
+        submissions = submissions
+            .where((s) => studentIds.contains(s['student_id']))
+            .toList();
+        // Admissions: HOD sees own department's applications only;
+        // teacher/student/parent never see admissions.
+        admissions = role == AppRole.hod
+            ? admissions
+                  .where((a) => courseDept[a['course_id']] == deptId)
+                  .toList()
+            : [];
+        // Logbook + feedback: HOD = department faculty, teacher =
+        // own entries/forms only, student/parent = none.
+        final deptTeacherIds = role == AppRole.hod
+            ? teachers.map((t) => t['id'] as String).toSet()
+            : const <String>{};
+        bool teacherInScope(dynamic teacherId) => role == AppRole.hod
+            ? deptTeacherIds.contains(teacherId)
+            : role == AppRole.teacher && teacherId == ownTeacherId;
+        logbook = logbook
+            .where((l) => teacherInScope(l['teacher_id']))
+            .toList();
+        feedbackForms = feedbackForms
+            .where((f) => teacherInScope(f['teacher_id']))
+            .toList();
+        final formIds = feedbackForms.map((f) => f['id'] as String).toSet();
+        feedbackResponses = feedbackResponses
+            .where((r) => formIds.contains(r['form_id']))
+            .toList();
+        // Events are denied for parents.
+        if (!AuthService.canAccess(role, AppModule.events)) {
+          events = [];
+          eventAttendance = [];
+        }
+        assignments = assignments.where((a) {
+          if (AuthService.isDepartmentScoped(role)) {
+            return subjectInScope(a['subject_id'] as String?);
+          }
+          if (role == AppRole.student) {
+            return a['division_id'] == ownDivisionId;
+          }
+          return false;
+        }).toList();
+        // Syllabus: parent has no syllabus access; others see only
+        // their department's / own course's subjects.
+        if (!AuthService.canAccess(role, AppModule.syllabus)) {
+          syllabusUnits = [];
+          syllabusTopics = [];
+          syllabusProgress = [];
+        } else {
+          syllabusUnits = syllabusUnits
+              .where((u) => subjectInScope(u['subject_id'] as String?))
+              .toList();
+          final unitIds = syllabusUnits.map((u) => u['id'] as String).toSet();
+          syllabusTopics = syllabusTopics
+              .where((t) => unitIds.contains(t['unit_id']))
+              .toList();
+          final topicIds = syllabusTopics.map((t) => t['id'] as String).toSet();
+          syllabusProgress = syllabusProgress
+              .where((p) => topicIds.contains(p['topic_id']))
+              .toList();
+        }
+        // Filter-dropdown option lists are scoped the same way, so a
+        // role cannot even pick another department/course/division.
+        if (AuthService.isDepartmentScoped(role)) {
+          departments = departments.where((d) => d['id'] == deptId).toList();
+          courses = courses.where((c) => c['department_id'] == deptId).toList();
+          final courseIds = courses.map((c) => c['id'] as String).toSet();
+          divisions = divisions
+              .where((d) => courseIds.contains(d['course_id']))
+              .toList();
+          subjects = subjects
+              .where((sub) => courseIds.contains(sub['course_id']))
+              .toList();
+        } else {
+          courses = courses.where((c) => c['id'] == ownCourseId).toList();
+          departments = departments
+              .where((d) => courses.any((c) => c['department_id'] == d['id']))
+              .toList();
+          divisions = divisions.where((d) => d['id'] == ownDivisionId).toList();
+          subjects = subjects
+              .where((sub) => sub['course_id'] == ownCourseId)
+              .toList();
+        }
+      }
+
       if (!mounted) return;
       setState(() {
         _students = students;
@@ -180,7 +391,8 @@ class _ReportsPageState extends State<ReportsPage> {
     return row.isEmpty ? '—' : row.first['roll_number'] as String;
   }
 
-  double _num(dynamic v) => v is num ? v.toDouble() : double.tryParse('$v') ?? 0;
+  double _num(dynamic v) =>
+      v is num ? v.toDouble() : double.tryParse('$v') ?? 0;
 
   bool _inDateRange(String? raw) {
     if (raw == null) return true;
@@ -232,7 +444,12 @@ class _ReportsPageState extends State<ReportsPage> {
       'event_attendance' => _eventAttendanceReport(),
       'assignment_submissions' => _assignmentSubmissions(),
       'faculty_logbook' => _facultyLogbook(),
-      _ => (['Note'], [['Unknown report type']]),
+      _ => (
+        ['Note'],
+        [
+          ['Unknown report type'],
+        ],
+      ),
     };
   }
 
@@ -274,7 +491,9 @@ class _ReportsPageState extends State<ReportsPage> {
           t['department_id'] != _departmentFilter) {
         continue;
       }
-      final dept = _departments.where((d) => d['id'] == t['department_id']).toList();
+      final dept = _departments
+          .where((d) => d['id'] == t['department_id'])
+          .toList();
       rows.add([
         t['employee_id'] as String? ?? '',
         t['full_name'] as String? ?? '',
@@ -286,7 +505,15 @@ class _ReportsPageState extends State<ReportsPage> {
       ]);
     }
     return (
-      ['Employee ID', 'Name', 'Email', 'Department', 'Designation', 'Qualification', 'Joining Date'],
+      [
+        'Employee ID',
+        'Name',
+        'Email',
+        'Department',
+        'Designation',
+        'Qualification',
+        'Joining Date',
+      ],
       rows,
     );
   }
@@ -311,7 +538,15 @@ class _ReportsPageState extends State<ReportsPage> {
       ]);
     }
     return (
-      ['Roll No.', 'Name', 'Course', 'Lectures', 'Present', 'Absent', 'Attendance %'],
+      [
+        'Roll No.',
+        'Name',
+        'Course',
+        'Lectures',
+        'Present',
+        'Absent',
+        'Attendance %',
+      ],
       rows,
     );
   }
@@ -375,8 +610,7 @@ class _ReportsPageState extends State<ReportsPage> {
         '${total - present}',
         '${(present * 100 / total).toStringAsFixed(1)}%',
       ];
-    }).toList()
-      ..sort((a, b) => a[0].compareTo(b[0]));
+    }).toList()..sort((a, b) => a[0].compareTo(b[0]));
     return (
       ['Month', 'Lectures Marked', 'Present', 'Absent', 'Attendance %'],
       rows,
@@ -403,9 +637,11 @@ class _ReportsPageState extends State<ReportsPage> {
         '${pct.toStringAsFixed(1)}%',
       ]);
     }
-    rows.sort((a, b) => double.parse(a[5].replaceAll('%', '')).compareTo(
-      double.parse(b[5].replaceAll('%', '')),
-    ));
+    rows.sort(
+      (a, b) =>
+          double.parse(a[5].replaceAll('%', ''))
+              .compareTo(double.parse(b[5].replaceAll('%', ''))),
+    );
     return (
       ['Roll No.', 'Name', 'Course', 'Lectures', 'Present', 'Attendance %'],
       rows,
@@ -415,10 +651,14 @@ class _ReportsPageState extends State<ReportsPage> {
   (List<String>, List<List<String>>) _examinationResults() {
     final rows = <List<String>>[];
     for (final r in _results) {
-      final exam = _examinations.where((e) => e['id'] == r['examination_id']).toList();
+      final exam = _examinations
+          .where((e) => e['id'] == r['examination_id'])
+          .toList();
       if (exam.isEmpty) continue;
       if (!_inDateRange(r['created_at'] as String?)) continue;
-      final student = _students.where((s) => s['id'] == r['student_id']).toList();
+      final student = _students
+          .where((s) => s['id'] == r['student_id'])
+          .toList();
       if (student.isEmpty || !_studentMatchesFilters(student.first)) continue;
       rows.add([
         _studentRoll(r['student_id'] as String),
@@ -432,7 +672,16 @@ class _ReportsPageState extends State<ReportsPage> {
       ]);
     }
     return (
-      ['Roll No.', 'Name', 'Examination', 'Subject', 'Marks', 'Total Marks', 'Grade', 'Status'],
+      [
+        'Roll No.',
+        'Name',
+        'Examination',
+        'Subject',
+        'Marks',
+        'Total Marks',
+        'Grade',
+        'Status',
+      ],
       rows,
     );
   }
@@ -441,10 +690,14 @@ class _ReportsPageState extends State<ReportsPage> {
     // One row per student per examination, with percentage.
     final rows = <List<String>>[];
     for (final r in _results) {
-      final exam = _examinations.where((e) => e['id'] == r['examination_id']).toList();
+      final exam = _examinations
+          .where((e) => e['id'] == r['examination_id'])
+          .toList();
       if (exam.isEmpty) continue;
       if (!_inDateRange(r['created_at'] as String?)) continue;
-      final student = _students.where((s) => s['id'] == r['student_id']).toList();
+      final student = _students
+          .where((s) => s['id'] == r['student_id'])
+          .toList();
       if (student.isEmpty || !_studentMatchesFilters(student.first)) continue;
       final total = _num(exam.first['total_marks']);
       final obtained = _num(r['marks_obtained']);
@@ -507,7 +760,9 @@ class _ReportsPageState extends State<ReportsPage> {
   (List<String>, List<List<String>>) _syllabusCompletion() {
     final rows = <List<String>>[];
     for (final unit in _syllabusUnits) {
-      final subject = _subjects.where((s) => s['id'] == unit['subject_id']).toList();
+      final subject = _subjects
+          .where((s) => s['id'] == unit['subject_id'])
+          .toList();
       if (subject.isEmpty) continue;
       if (_courseFilter != null &&
           subject.first['course_id'] != _courseFilter) {
@@ -520,7 +775,9 @@ class _ReportsPageState extends State<ReportsPage> {
       final progress = _syllabusProgress
           .where((p) => topicIds.contains(p['topic_id']))
           .toList();
-      final completed = progress.where((p) => p['status'] == 'completed').length;
+      final completed = progress
+          .where((p) => p['status'] == 'completed')
+          .length;
       final pct = topics.isEmpty
           ? 'No topics'
           : '${(completed * 100 / topics.length).toStringAsFixed(1)}%';
@@ -532,10 +789,7 @@ class _ReportsPageState extends State<ReportsPage> {
         pct,
       ]);
     }
-    return (
-      ['Subject', 'Unit', 'Topics', 'Completed', 'Completion %'],
-      rows,
-    );
+    return (['Subject', 'Unit', 'Topics', 'Completed', 'Completion %'], rows);
   }
 
   (List<String>, List<List<String>>) _admissionReport() {
@@ -544,7 +798,9 @@ class _ReportsPageState extends State<ReportsPage> {
       if (!_inDateRange(a['applied_at'] as String?)) continue;
       if (_courseFilter != null && a['course_id'] != _courseFilter) continue;
       if (_departmentFilter != null) {
-        final course = _courses.where((c) => c['id'] == a['course_id']).toList();
+        final course = _courses
+            .where((c) => c['id'] == a['course_id'])
+            .toList();
         if (course.isEmpty ||
             course.first['department_id'] != _departmentFilter) {
           continue;
@@ -560,7 +816,14 @@ class _ReportsPageState extends State<ReportsPage> {
       ]);
     }
     return (
-      ['Application No.', 'Applicant', 'Email', 'Course', 'Status', 'Applied On'],
+      [
+        'Application No.',
+        'Applicant',
+        'Email',
+        'Course',
+        'Status',
+        'Applied On',
+      ],
       rows,
     );
   }
@@ -568,7 +831,9 @@ class _ReportsPageState extends State<ReportsPage> {
   (List<String>, List<List<String>>) _feesReport() {
     final rows = <List<String>>[];
     for (final f in _feeRows) {
-      final student = _students.where((s) => s['id'] == f['student_id']).toList();
+      final student = _students
+          .where((s) => s['id'] == f['student_id'])
+          .toList();
       if (student.isEmpty || !_studentMatchesFilters(student.first)) continue;
       final due = _num(f['amount_due']);
       final paid = _num(f['amount_paid']);
@@ -585,7 +850,16 @@ class _ReportsPageState extends State<ReportsPage> {
       ]);
     }
     return (
-      ['Roll No.', 'Name', 'Course', 'Instalment', 'Due (Rs)', 'Paid (Rs)', 'Balance (Rs)', 'Status'],
+      [
+        'Roll No.',
+        'Name',
+        'Course',
+        'Instalment',
+        'Due (Rs)',
+        'Paid (Rs)',
+        'Balance (Rs)',
+        'Status',
+      ],
       rows,
     );
   }
@@ -603,7 +877,7 @@ class _ReportsPageState extends State<ReportsPage> {
       final avg = ratings.isEmpty
           ? 'No responses'
           : (ratings.fold<double>(0, (a, b) => a + b) / ratings.length)
-              .toStringAsFixed(2);
+                .toStringAsFixed(2);
       rows.add([
         form['title'] as String? ?? '',
         _teacherName(form['teacher_id'] as String? ?? ''),
@@ -635,17 +909,16 @@ class _ReportsPageState extends State<ReportsPage> {
         '$present',
       ]);
     }
-    return (
-      ['Event', 'Type', 'Date', 'Venue', 'Marked', 'Present'],
-      rows,
-    );
+    return (['Event', 'Type', 'Date', 'Venue', 'Marked', 'Present'], rows);
   }
 
   (List<String>, List<List<String>>) _assignmentSubmissions() {
     final rows = <List<String>>[];
     for (final a in _assignments) {
       if (_courseFilter != null) {
-        final subject = _subjects.where((s) => s['id'] == a['subject_id']).toList();
+        final subject = _subjects
+            .where((s) => s['id'] == a['subject_id'])
+            .toList();
         if (subject.isEmpty || subject.first['course_id'] != _courseFilter) {
           continue;
         }
@@ -664,7 +937,14 @@ class _ReportsPageState extends State<ReportsPage> {
       ]);
     }
     return (
-      ['Assignment', 'Subject', 'Division', 'Due Date', 'Submissions', 'Graded'],
+      [
+        'Assignment',
+        'Subject',
+        'Division',
+        'Due Date',
+        'Submissions',
+        'Graded',
+      ],
       rows,
     );
   }
@@ -674,7 +954,9 @@ class _ReportsPageState extends State<ReportsPage> {
     for (final l in _logbook) {
       if (!_inDateRange(l['date'] as String?)) continue;
       if (_departmentFilter != null) {
-        final teacher = _teachers.where((t) => t['id'] == l['teacher_id']).toList();
+        final teacher = _teachers
+            .where((t) => t['id'] == l['teacher_id'])
+            .toList();
         if (teacher.isEmpty ||
             teacher.first['department_id'] != _departmentFilter) {
           continue;
@@ -692,6 +974,14 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   Future<void> _generate() async {
+    if (!_allowedTypes.containsKey(_type)) {
+      _snack('This report is not available for your role.', isError: true);
+      return;
+    }
+    if (_fromDate != null && _toDate != null && _fromDate!.isAfter(_toDate!)) {
+      _snack('From date must be on or before To date.', isError: true);
+      return;
+    }
     setState(() => _generating = true);
     final (headers, rows) = _buildReport();
     if (!mounted) return;
@@ -704,9 +994,7 @@ class _ReportsPageState extends State<ReportsPage> {
   }
 
   String get _subtitle {
-    final parts = <String>[
-      ReportService.reportTypes[_type] ?? _type,
-    ];
+    final parts = <String>[ReportService.reportTypes[_type] ?? _type];
     if (_fromDate != null) {
       parts.add('from ${DateFormat('d MMM yyyy').format(_fromDate!)}');
     }
@@ -716,9 +1004,9 @@ class _ReportsPageState extends State<ReportsPage> {
     if (_departmentFilter != null) {
       parts.add(
         _departments
-            .where((d) => d['id'] == _departmentFilter)
-            .map((d) => d['name'] as String)
-            .firstOrNull ??
+                .where((d) => d['id'] == _departmentFilter)
+                .map((d) => d['name'] as String)
+                .firstOrNull ??
             '',
       );
     }
@@ -728,29 +1016,55 @@ class _ReportsPageState extends State<ReportsPage> {
     return parts.join(' • ');
   }
 
+  bool get _exportAllowed {
+    if (!_canExport) {
+      _snack(
+        'Downloading reports is available to the Principal, '
+        'Administrator and HOD only.',
+        isError: true,
+      );
+      return false;
+    }
+    if (!_generated) {
+      _snack('Generate the report first.', isError: true);
+      return false;
+    }
+    return true;
+  }
+
   Future<void> _downloadCsv() async {
-    final csv = ReportService.buildCsv(_headers, _rows);
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: 'Save report as CSV',
-      fileName: ReportService.fileNameFor(_type, 'csv'),
-      bytes: utf8.encode(csv),
-    );
-    if (path != null) _snack('CSV saved (${_rows.length} row(s)).');
+    if (!_exportAllowed) return;
+    try {
+      final csv = ReportService.buildCsv(_headers, _rows);
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save report as CSV',
+        fileName: ReportService.fileNameFor(_type, 'csv'),
+        bytes: utf8.encode(csv),
+      );
+      if (path != null) _snack('CSV saved (${_rows.length} row(s)).');
+    } on Exception catch (e) {
+      _snack('Could not save the CSV: $e', isError: true);
+    }
   }
 
   Future<void> _downloadPdf() async {
-    final bytes = await ReportService.buildPdf(
-      title: ReportService.reportTypes[_type] ?? _type,
-      subtitle: _subtitle,
-      headers: _headers,
-      rows: _rows,
-    );
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: 'Save report as PDF',
-      fileName: ReportService.fileNameFor(_type, 'pdf'),
-      bytes: bytes,
-    );
-    if (path != null) _snack('PDF saved (${_rows.length} row(s)).');
+    if (!_exportAllowed) return;
+    try {
+      final bytes = await ReportService.buildPdf(
+        title: ReportService.reportTypes[_type] ?? _type,
+        subtitle: _subtitle,
+        headers: _headers,
+        rows: _rows,
+      );
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save report as PDF',
+        fileName: ReportService.fileNameFor(_type, 'pdf'),
+        bytes: bytes,
+      );
+      if (path != null) _snack('PDF saved (${_rows.length} row(s)).');
+    } on Exception catch (e) {
+      _snack('Could not save the PDF: $e', isError: true);
+    }
   }
 
   Future<void> _pickDate({required bool from}) async {
@@ -778,306 +1092,344 @@ class _ReportsPageState extends State<ReportsPage> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: AppTheme.pagePadding,
+          ? Center(
+              child: Padding(
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: _load,
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : SingleChildScrollView(
+              padding: AppTheme.pagePadding,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  AppTheme.card(
                     child: Column(
-                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        DropdownButtonFormField<String>(
+                          initialValue: _allowedTypes.containsKey(_type)
+                              ? _type
+                              : _allowedTypes.keys.first,
+                          decoration: const InputDecoration(
+                            labelText: 'Report type',
+                          ),
+                          items: _allowedTypes.entries
+                              .map(
+                                (e) => DropdownMenuItem<String>(
+                                  value: e.key,
+                                  child: Text(e.value),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: (v) => setState(() {
+                            _type = v ?? _allowedTypes.keys.first;
+                            _generated = false;
+                          }),
+                        ),
+                        const SizedBox(height: 8),
                         Text(
-                          _error!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: AppTheme.error),
+                          switch (_user.role) {
+                            AppRole.principal || AppRole.administrator =>
+                              'College-wide reports. Download as PDF or CSV.',
+                            AppRole.hod =>
+                              'Reports cover your department only. '
+                                  'Download as PDF or CSV.',
+                            AppRole.teacher =>
+                              'Reports cover your department only and '
+                                  'are view-only here; downloading is '
+                                  'available to the Principal, '
+                                  'Administrator and HOD.',
+                            AppRole.student =>
+                              'Reports show only your own records '
+                                  'and are view-only here.',
+                            AppRole.parent =>
+                              "Reports show only your child's records "
+                                  'and are view-only here.',
+                          },
+                          style: const TextStyle(color: AppTheme.textSecondary),
                         ),
                         const SizedBox(height: 12),
-                        ElevatedButton(
-                          onPressed: _load,
-                          child: const Text('Retry'),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: () => _pickDate(from: true),
+                                icon: const Icon(Icons.date_range_outlined),
+                                label: Text(
+                                  _fromDate == null
+                                      ? 'From date'
+                                      : DateFormat('d MMM yyyy')
+                                            .format(_fromDate!),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: () => _pickDate(from: false),
+                                icon: const Icon(Icons.date_range_outlined),
+                                label: Text(
+                                  _toDate == null
+                                      ? 'To date'
+                                      : DateFormat('d MMM yyyy')
+                                            .format(_toDate!),
+                                ),
+                              ),
+                            ),
+                            if (_fromDate != null || _toDate != null)
+                              IconButton(
+                                tooltip: 'Clear dates',
+                                onPressed: () => setState(() {
+                                  _fromDate = null;
+                                  _toDate = null;
+                                  _generated = false;
+                                }),
+                                icon: const Icon(Icons.clear),
+                              ),
+                          ],
+                        ),
+                        // Department/course/division/semester
+                        // filters are staff-only; student/parent
+                        // reports are already own/child-scoped.
+                        if (AuthService.isStaff(_user.role)) ...[
+                          const SizedBox(height: 12),
+                          DropdownButtonFormField<String>(
+                            initialValue: _departmentFilter,
+                            decoration: const InputDecoration(
+                              labelText: 'Department (optional)',
+                            ),
+                            items: [
+                              const DropdownMenuItem<String>(
+                                child: Text('All departments'),
+                              ),
+                              ..._departments.map(
+                                (d) => DropdownMenuItem<String>(
+                                  value: d['id'] as String,
+                                  child: Text(d['name'] as String),
+                                ),
+                              ),
+                            ],
+                            onChanged: (v) => setState(() {
+                              _departmentFilter = v;
+                              _courseFilter = null;
+                              _divisionFilter = null;
+                              _generated = false;
+                            }),
+                          ),
+                          if (_departments.isEmpty)
+                            const Padding(
+                              padding: EdgeInsets.only(top: 8),
+                              child: Text(
+                                'No departments available to filter by yet.',
+                                style: TextStyle(color: AppTheme.textSecondary),
+                              ),
+                            ),
+                          const SizedBox(height: 12),
+                          DropdownButtonFormField<String>(
+                            key: ValueKey(_departmentFilter),
+                            initialValue: _courseFilter,
+                            decoration: const InputDecoration(
+                              labelText: 'Course (optional)',
+                            ),
+                            items: [
+                              const DropdownMenuItem<String>(
+                                child: Text('All courses'),
+                              ),
+                              ..._courses
+                                  .where(
+                                    (c) =>
+                                        _departmentFilter == null ||
+                                        c['department_id'] == _departmentFilter,
+                                  )
+                                  .map(
+                                    (c) => DropdownMenuItem<String>(
+                                      value: c['id'] as String,
+                                      child: Text(c['name'] as String),
+                                    ),
+                                  ),
+                            ],
+                            onChanged: (v) => setState(() {
+                              _courseFilter = v;
+                              _divisionFilter = null;
+                              _generated = false;
+                            }),
+                          ),
+                          if (_courses.isEmpty)
+                            const Padding(
+                              padding: EdgeInsets.only(top: 8),
+                              child: Text(
+                                'No courses available to filter by yet.',
+                                style: TextStyle(color: AppTheme.textSecondary),
+                              ),
+                            ),
+                          const SizedBox(height: 12),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: DropdownButtonFormField<String>(
+                                  key: ValueKey(_courseFilter),
+                                  initialValue: _divisionFilter,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Division (optional)',
+                                  ),
+                                  items: [
+                                    const DropdownMenuItem<String>(
+                                      child: Text('All divisions'),
+                                    ),
+                                    ..._divisions
+                                        .where(
+                                          (d) =>
+                                              _courseFilter == null ||
+                                              d['course_id'] == _courseFilter,
+                                        )
+                                        .map(
+                                          (d) => DropdownMenuItem<String>(
+                                            value: d['id'] as String,
+                                            child: Text('Div ${d['name']}'),
+                                          ),
+                                        ),
+                                  ],
+                                  onChanged: (v) => setState(() {
+                                    _divisionFilter = v;
+                                    _generated = false;
+                                  }),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: DropdownButtonFormField<int>(
+                                  initialValue: _semesterFilter,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Semester (optional)',
+                                  ),
+                                  items: [
+                                    const DropdownMenuItem<int>(
+                                      child: Text('All semesters'),
+                                    ),
+                                    ...[1, 2, 3, 4, 5, 6].map(
+                                      (n) => DropdownMenuItem(
+                                        value: n,
+                                        child: Text('Semester $n'),
+                                      ),
+                                    ),
+                                  ],
+                                  onChanged: (v) => setState(() {
+                                    _semesterFilter = v;
+                                    _generated = false;
+                                  }),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                        const SizedBox(height: 16),
+                        SizedBox(
+                          width: double.infinity,
+                          child: ElevatedButton.icon(
+                            onPressed: _generating ? null : _generate,
+                            icon: const Icon(Icons.bar_chart_outlined),
+                            label: _generating
+                                ? const Text('Generating…')
+                                : Text(
+                                    _canExport
+                                        ? 'Generate report'
+                                        : 'View report',
+                                  ),
+                          ),
                         ),
                       ],
                     ),
                   ),
-                )
-              : SingleChildScrollView(
-                  padding: AppTheme.pagePadding,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
+                  const SizedBox(height: 16),
+                  if (_generated) ...[
+                    Text(
+                      '${ReportService.reportTypes[_type]} — ${_rows.length} row(s)',
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                    Text(
+                      _subtitle,
+                      style: const TextStyle(color: AppTheme.textSecondary),
+                    ),
+                    const SizedBox(height: 8),
+                    if (_canExport)
+                      Row(
+                        children: [
+                          ElevatedButton.icon(
+                            onPressed: _downloadPdf,
+                            icon: const Icon(Icons.picture_as_pdf_outlined),
+                            label: const Text('Download PDF'),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            onPressed: _downloadCsv,
+                            icon: const Icon(Icons.table_chart_outlined),
+                            label: const Text('Download CSV'),
+                          ),
+                        ],
+                      ),
+                    const SizedBox(height: 12),
+                    if (_rows.isEmpty)
                       AppTheme.card(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            DropdownButtonFormField<String>(
-                              initialValue: _type,
-                              decoration: const InputDecoration(
-                                labelText: 'Report type',
-                              ),
-                              items: ReportService.reportTypes.entries
-                                  .map(
-                                    (e) => DropdownMenuItem<String>(
-                                      value: e.key,
-                                      child: Text(e.value),
-                                    ),
-                                  )
-                                  .toList(),
-                              onChanged: (v) => setState(() {
-                                _type = v ?? 'student_directory';
-                                _generated = false;
-                              }),
+                        child: const Center(
+                          child: Padding(
+                            padding: EdgeInsets.all(24),
+                            child: Text(
+                              'No records match the selected filters.',
+                              style: TextStyle(color: AppTheme.textSecondary),
                             ),
-                            const SizedBox(height: 12),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: OutlinedButton.icon(
-                                    onPressed: () => _pickDate(from: true),
-                                    icon: const Icon(Icons.date_range_outlined),
-                                    label: Text(
-                                      _fromDate == null
-                                          ? 'From date'
-                                          : DateFormat(
-                                              'd MMM yyyy',
-                                            ).format(_fromDate!),
-                                    ),
+                          ),
+                        ),
+                      )
+                    else
+                      AppTheme.card(
+                        padding: EdgeInsets.zero,
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: DataTable(
+                            columns: _headers
+                                .map((h) => DataColumn(label: Text(h)))
+                                .toList(),
+                            rows: _rows
+                                .take(50)
+                                .map(
+                                  (r) => DataRow(
+                                    cells: r
+                                        .map((c) => DataCell(Text(c)))
+                                        .toList(),
                                   ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: OutlinedButton.icon(
-                                    onPressed: () => _pickDate(from: false),
-                                    icon: const Icon(Icons.date_range_outlined),
-                                    label: Text(
-                                      _toDate == null
-                                          ? 'To date'
-                                          : DateFormat(
-                                              'd MMM yyyy',
-                                            ).format(_toDate!),
-                                    ),
-                                  ),
-                                ),
-                                if (_fromDate != null || _toDate != null)
-                                  IconButton(
-                                    tooltip: 'Clear dates',
-                                    onPressed: () => setState(() {
-                                      _fromDate = null;
-                                      _toDate = null;
-                                      _generated = false;
-                                    }),
-                                    icon: const Icon(Icons.clear),
-                                  ),
-                              ],
-                            ),
-                            const SizedBox(height: 12),
-                            DropdownButtonFormField<String>(
-                              initialValue: _departmentFilter,
-                              decoration: const InputDecoration(
-                                labelText: 'Department (optional)',
-                              ),
-                              items: [
-                                const DropdownMenuItem<String>(
-                                  child: Text('All departments'),
-                                ),
-                                ..._departments.map(
-                                  (d) => DropdownMenuItem<String>(
-                                    value: d['id'] as String,
-                                    child: Text(d['name'] as String),
-                                  ),
-                                ),
-                              ],
-                              onChanged: (v) => setState(() {
-                                _departmentFilter = v;
-                                _courseFilter = null;
-                                _divisionFilter = null;
-                                _generated = false;
-                              }),
-                            ),
-                            const SizedBox(height: 12),
-                            DropdownButtonFormField<String>(
-                              key: ValueKey(_departmentFilter),
-                              initialValue: _courseFilter,
-                              decoration: const InputDecoration(
-                                labelText: 'Course (optional)',
-                              ),
-                              items: [
-                                const DropdownMenuItem<String>(
-                                  child: Text('All courses'),
-                                ),
-                                ..._courses
-                                    .where(
-                                      (c) =>
-                                          _departmentFilter == null ||
-                                          c['department_id'] ==
-                                              _departmentFilter,
-                                    )
-                                    .map(
-                                      (c) => DropdownMenuItem<String>(
-                                        value: c['id'] as String,
-                                        child: Text(c['name'] as String),
-                                      ),
-                                    ),
-                              ],
-                              onChanged: (v) => setState(() {
-                                _courseFilter = v;
-                                _divisionFilter = null;
-                                _generated = false;
-                              }),
-                            ),
-                            const SizedBox(height: 12),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: DropdownButtonFormField<String>(
-                                    key: ValueKey(_courseFilter),
-                                    initialValue: _divisionFilter,
-                                    decoration: const InputDecoration(
-                                      labelText: 'Division (optional)',
-                                    ),
-                                    items: [
-                                      const DropdownMenuItem<String>(
-                                        child: Text('All divisions'),
-                                      ),
-                                      ..._divisions
-                                          .where(
-                                            (d) =>
-                                                _courseFilter == null ||
-                                                d['course_id'] ==
-                                                    _courseFilter,
-                                          )
-                                          .map(
-                                            (d) => DropdownMenuItem<String>(
-                                              value: d['id'] as String,
-                                              child: Text(
-                                                'Div ${d['name']}',
-                                              ),
-                                            ),
-                                          ),
-                                    ],
-                                    onChanged: (v) => setState(() {
-                                      _divisionFilter = v;
-                                      _generated = false;
-                                    }),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: DropdownButtonFormField<int>(
-                                    initialValue: _semesterFilter,
-                                    decoration: const InputDecoration(
-                                      labelText: 'Semester (optional)',
-                                    ),
-                                    items: [
-                                      const DropdownMenuItem<int>(
-                                        child: Text('All semesters'),
-                                      ),
-                                      ...[1, 2, 3, 4, 5, 6].map(
-                                        (n) => DropdownMenuItem(
-                                          value: n,
-                                          child: Text('Semester $n'),
-                                        ),
-                                      ),
-                                    ],
-                                    onChanged: (v) => setState(() {
-                                      _semesterFilter = v;
-                                      _generated = false;
-                                    }),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 16),
-                            SizedBox(
-                              width: double.infinity,
-                              child: ElevatedButton.icon(
-                                onPressed: _generating ? null : _generate,
-                                icon: const Icon(Icons.bar_chart_outlined),
-                                label: _generating
-                                    ? const Text('Generating…')
-                                    : const Text('Generate report'),
-                              ),
-                            ),
-                          ],
+                                )
+                                .toList(),
+                          ),
                         ),
                       ),
-                      const SizedBox(height: 16),
-                      if (_generated) ...[
-                        Text(
-                          '${ReportService.reportTypes[_type]} — ${_rows.length} row(s)',
-                          style: Theme.of(context).textTheme.titleLarge,
-                        ),
-                        Text(
-                          _subtitle,
+                    if (_rows.length > 50)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(
+                          'Preview shows the first 50 of ${_rows.length} rows.'
+                          '${_canExport ? ' The download contains all rows.' : ''}',
                           style: const TextStyle(color: AppTheme.textSecondary),
                         ),
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            ElevatedButton.icon(
-                              onPressed: _downloadPdf,
-                              icon: const Icon(Icons.picture_as_pdf_outlined),
-                              label: const Text('Download PDF'),
-                            ),
-                            const SizedBox(width: 8),
-                            OutlinedButton.icon(
-                              onPressed: _downloadCsv,
-                              icon: const Icon(Icons.table_chart_outlined),
-                              label: const Text('Download CSV'),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        if (_rows.isEmpty)
-                          AppTheme.card(
-                            child: const Center(
-                              child: Padding(
-                                padding: EdgeInsets.all(24),
-                                child: Text(
-                                  'No records match the selected filters.',
-                                  style: TextStyle(
-                                    color: AppTheme.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          AppTheme.card(
-                            padding: EdgeInsets.zero,
-                            child: SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              child: DataTable(
-                                columns: _headers
-                                    .map((h) => DataColumn(label: Text(h)))
-                                    .toList(),
-                                rows: _rows
-                                    .take(50)
-                                    .map(
-                                      (r) => DataRow(
-                                        cells: r
-                                            .map(
-                                              (c) => DataCell(Text(c)),
-                                            )
-                                            .toList(),
-                                      ),
-                                    )
-                                    .toList(),
-                              ),
-                            ),
-                          ),
-                        if (_rows.length > 50)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 8),
-                            child: Text(
-                              'Preview shows the first 50 of ${_rows.length} rows. '
-                              'The download contains all rows.',
-                              style: const TextStyle(
-                                color: AppTheme.textSecondary,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ],
-                  ),
-                ),
+                      ),
+                  ],
+                ],
+              ),
+            ),
     );
   }
 }

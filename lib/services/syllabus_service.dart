@@ -52,9 +52,7 @@ class SyllabusService {
     List<Map<String, dynamic>> progressRows,
   ) {
     if (topicIds.isEmpty) return 0;
-    final byTopic = {
-      for (final r in progressRows) r['topic_id'] as String: r,
-    };
+    final byTopic = {for (final r in progressRows) r['topic_id'] as String: r};
     var done = 0;
     for (final id in topicIds) {
       if (byTopic[id]?['status'] == SyllabusTopicStatus.completed) done++;
@@ -97,9 +95,7 @@ class SyllabusService {
   }
 
   /// All topics of a subject, in unit order then topic order.
-  Future<List<Map<String, dynamic>>> topicsForSubject(
-    String subjectId,
-  ) async {
+  Future<List<Map<String, dynamic>>> topicsForSubject(String subjectId) async {
     final units = await unitsForSubject(subjectId);
     final topics = <Map<String, dynamic>>[];
     for (final unit in units) {
@@ -327,8 +323,9 @@ class SyllabusService {
     final result = <String, double>{};
     for (final subject in allSubjects) {
       if (!courseIds.contains(subject['course_id'])) continue;
-      result[subject['id'] as String] =
-          await completionForSubject(subject['id'] as String);
+      result[subject['id'] as String] = await completionForSubject(
+        subject['id'] as String,
+      );
     }
     return result;
   }
@@ -353,18 +350,14 @@ class SyllabusService {
   // Teacher assignments
   // ------------------------------------------------------------------
 
-  Future<List<Map<String, dynamic>>> assignmentsForTeacher(
-    String teacherId,
-  ) {
+  Future<List<Map<String, dynamic>>> assignmentsForTeacher(String teacherId) {
     return _db.fetchAll(
       'teacher_assignments',
       equals: {'teacher_id': teacherId},
     );
   }
 
-  Future<List<Map<String, dynamic>>> assignmentsForSubject(
-    String subjectId,
-  ) {
+  Future<List<Map<String, dynamic>>> assignmentsForSubject(String subjectId) {
     return _db.fetchAll(
       'teacher_assignments',
       equals: {'subject_id': subjectId},

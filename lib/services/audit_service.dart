@@ -47,10 +47,7 @@ class AuditService {
       'created_at': DateTime.now().toIso8601String(),
     };
     try {
-      final saved = await DatabaseService.instance.insert(
-        'audit_logs',
-        row,
-      );
+      final saved = await DatabaseService.instance.insert('audit_logs', row);
       return saved['id'] as String?;
     } on Exception {
       return null;

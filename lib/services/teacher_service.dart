@@ -141,9 +141,7 @@ class TeacherService {
       recordType: 'teachers',
       recordId: id,
       action: 'update',
-      oldValue: {
-        for (final k in changes.keys) k: teacherRow[k],
-      },
+      oldValue: {for (final k in changes.keys) k: teacherRow[k]},
       newValue: changes,
     );
   }
@@ -239,7 +237,9 @@ class TeacherService {
   }
 
   /// Leave requests for teachers (optionally one teacher). Newest first.
-  Future<List<Map<String, dynamic>>> leaveRequests({String? teacherUserId}) async {
+  Future<List<Map<String, dynamic>>> leaveRequests({
+    String? teacherUserId,
+  }) async {
     final rows = await _db.fetchAll(
       'leave_applications',
       equals: {'applicant_type': 'teacher'},
@@ -293,10 +293,7 @@ class TeacherService {
     required Map<String, dynamic> teacherRow,
   }) async {
     final id = teacherRow['id'] as String;
-    await _db.update('teachers', id, {
-      'is_deleted': false,
-      'deleted_at': null,
-    });
+    await _db.update('teachers', id, {'is_deleted': false, 'deleted_at': null});
     await _audit.logChange(
       user: actor,
       recordType: 'teachers',

@@ -11,6 +11,7 @@ import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
 import '../../services/assignment_service.dart';
+import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../widgets/app_shell.dart';
 
@@ -51,15 +52,18 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
 
   User? get _user => ref.watch(currentUserProvider);
 
+  /// Staff (teacher/HOD/principal/admin) create and grade; students
+  /// only submit; parents have no access to this module.
   bool get _canCreate {
     final role = _user?.role;
-    return role == AppRole.teacher ||
-        role == AppRole.hod ||
-        role == AppRole.principal ||
-        role == AppRole.administrator;
+    return role != null &&
+        AuthService.isStaff(role) &&
+        AuthService.canWrite(role, AppModule.assignments);
   }
 
   bool get _isStudent => _user?.role == AppRole.student;
+
+  bool get _isParent => _user?.role == AppRole.parent;
 
   @override
   void initState() {
@@ -103,9 +107,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
       // Parent: resolve the linked child.
       String? resolvedStudentId = myStudentId;
       if (user.role == AppRole.parent) {
-        final rows = students
-            .where((s) => s['user_id'] == user.id)
-            .toList();
+        final rows = students.where((s) => s['user_id'] == user.id).toList();
         if (rows.isEmpty) {
           final parentRows = await _db.fetchAll(
             'parents',
@@ -179,7 +181,9 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
       final title = (a['title'] as String? ?? '').toLowerCase();
       final subject = (_subjectNames[a['subject_id'] as String] ?? '')
           .toLowerCase();
-      if (query.isNotEmpty && !title.contains(query) && !subject.contains(query)) {
+      if (query.isNotEmpty &&
+          !title.contains(query) &&
+          !subject.contains(query)) {
         return false;
       }
       if (_filter == 'All') return true;
@@ -251,7 +255,10 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
 
   Future<void> _showCreateDialog() async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_canCreate) {
+      _snack('Only staff can create assignments.', isError: true);
+      return;
+    }
     final titleController = TextEditingController();
     final descController = TextEditingController();
     final marksController = TextEditingController(text: '20');
@@ -281,43 +288,56 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                   TextFormField(
                     controller: titleController,
                     decoration: const InputDecoration(labelText: 'Title *'),
-                    validator: (v) =>
-                        (v == null || v.trim().isEmpty) ? 'Title is required.' : null,
+                    validator: (v) => (v == null || v.trim().isEmpty)
+                        ? 'Title is required.'
+                        : null,
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
                     controller: descController,
-                    decoration: const InputDecoration(
-                      labelText: 'Description',
-                    ),
+                    decoration: const InputDecoration(labelText: 'Description'),
                     maxLines: 3,
                   ),
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: subjectId,
-                    decoration: const InputDecoration(labelText: 'Subject'),
-                    items: [
-                      for (final s in _subjects)
-                        DropdownMenuItem(
-                          value: s['id'] as String,
-                          child: Text(s['name'] as String),
-                        ),
-                    ],
-                    onChanged: (v) => setDialogState(() => subjectId = v),
-                  ),
+                  if (_subjects.isEmpty)
+                    const Text(
+                      'No subjects exist yet — add a subject before creating an assignment.',
+                      style: TextStyle(color: AppTheme.warning),
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: subjectId,
+                      decoration: const InputDecoration(labelText: 'Subject'),
+                      items: [
+                        for (final s in _subjects)
+                          DropdownMenuItem(
+                            value: s['id'] as String,
+                            child: Text(s['name'] as String),
+                          ),
+                      ],
+                      onChanged: (v) => setDialogState(() => subjectId = v),
+                    ),
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: divisionId,
-                    decoration: const InputDecoration(labelText: 'Division'),
-                    items: [
-                      for (final d in _divisions)
-                        DropdownMenuItem(
-                          value: d['id'] as String,
-                          child: Text(_divisionLabels[d['id'] as String] ?? ''),
-                        ),
-                    ],
-                    onChanged: (v) => setDialogState(() => divisionId = v),
-                  ),
+                  if (_divisions.isEmpty)
+                    const Text(
+                      'No divisions exist yet — add a division before creating an assignment.',
+                      style: TextStyle(color: AppTheme.warning),
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: divisionId,
+                      decoration: const InputDecoration(labelText: 'Division'),
+                      items: [
+                        for (final d in _divisions)
+                          DropdownMenuItem(
+                            value: d['id'] as String,
+                            child: Text(
+                              _divisionLabels[d['id'] as String] ?? '',
+                            ),
+                          ),
+                      ],
+                      onChanged: (v) => setDialogState(() => divisionId = v),
+                    ),
                   const SizedBox(height: 12),
                   TextFormField(
                     controller: marksController,
@@ -405,8 +425,10 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                   : () async {
                       if (!formKey.currentState!.validate()) return;
                       if (subjectId == null || divisionId == null) {
-                        _snack('Choose a subject and a division.',
-                            isError: true);
+                        _snack(
+                          'Choose a subject and a division.',
+                          isError: true,
+                        );
                         return;
                       }
                       setDialogState(() => saving = true);
@@ -425,8 +447,10 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                         if (context.mounted) Navigator.of(context).pop(true);
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
-                        _snack('Could not save the assignment: $e',
-                            isError: true);
+                        _snack(
+                          'Could not save the assignment: $e',
+                          isError: true,
+                        );
                       }
                     },
               child: saving
@@ -488,9 +512,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
               ),
               Text('Total marks: ${assignment['total_marks'] ?? ''}'),
               if (assignment['attachment_name'] != null)
-                Text(
-                  'Attachment: ${assignment['attachment_name']}',
-                ),
+                Text('Attachment: ${assignment['attachment_name']}'),
               const SizedBox(height: 16),
               if (_isStudent) ...[
                 if (mine == null)
@@ -531,7 +553,9 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                   for (final s in submissions)
                     ListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: Text(_studentNames[s['student_id'] as String] ?? ''),
+                      title: Text(
+                        _studentNames[s['student_id'] as String] ?? '',
+                      ),
                       subtitle: Text(
                         '${_rollNumbers[s['student_id'] as String] ?? ''} • '
                         '${s['marks_obtained'] == null ? 'Not graded' : 'Marks: ${s['marks_obtained']}'}'
@@ -559,9 +583,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.pending_outlined),
                       title: Text(_studentNames[s['id'] as String] ?? ''),
-                      subtitle: Text(
-                        _rollNumbers[s['id'] as String] ?? '',
-                      ),
+                      subtitle: Text(_rollNumbers[s['id'] as String] ?? ''),
                     ),
               ],
             ],
@@ -571,6 +593,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
           if (_canCreate)
             TextButton(
               onPressed: () async {
+                if (!_canCreate) return;
                 Navigator.of(context).pop();
                 final csv = AssignmentService.reportCsv(
                   assignment: assignment,
@@ -589,6 +612,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
           if (_canCreate)
             TextButton(
               onPressed: () async {
+                if (!_canCreate) return;
                 final confirmed = await _confirm(
                   'Delete assignment?',
                   'This deletes the assignment and all its submissions. This cannot be undone.',
@@ -633,7 +657,10 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
   ) async {
     final user = _user;
     final studentId = _myStudentId;
-    if (user == null || studentId == null) return;
+    if (user == null || !_isStudent || studentId == null) {
+      _snack('Only students can submit assignments.', isError: true);
+      return;
+    }
     final answerController = TextEditingController(
       text: existing?['text_answer'] as String? ?? '',
     );
@@ -673,7 +700,8 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                 TextField(
                   controller: answerController,
                   decoration: const InputDecoration(
-                    labelText: 'Written answer (optional if a file is attached)',
+                    labelText:
+                        'Written answer (optional if a file is attached)',
                   ),
                   maxLines: 5,
                 ),
@@ -694,6 +722,14 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
               onPressed: saving
                   ? null
                   : () async {
+                      if (fileName == null &&
+                          answerController.text.trim().isEmpty) {
+                        _snack(
+                          'Attach a file or write an answer before submitting.',
+                          isError: true,
+                        );
+                        return;
+                      }
                       setDialogState(() => saving = true);
                       try {
                         await _service.submitAssignment(
@@ -727,7 +763,10 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
     Map<String, dynamic> submission,
   ) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_canCreate) {
+      _snack('Only staff can grade submissions.', isError: true);
+      return;
+    }
     final marksController = TextEditingController(
       text: submission['marks_obtained']?.toString() ?? '',
     );
@@ -821,6 +860,21 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (_isParent) {
+      return const AppShell(
+        title: 'Assignments',
+        body: Center(
+          child: Padding(
+            padding: AppTheme.pagePadding,
+            child: Text(
+              'Assignments are not available for parent accounts.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: AppTheme.textSecondary),
+            ),
+          ),
+        ),
+      );
+    }
     final filters = _isStudent
         ? const ['All', 'Open', 'Pending', 'Submitted', 'Graded', 'Overdue']
         : const ['All', 'Open', 'Overdue'];
@@ -895,8 +949,7 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                       onRefresh: _load,
                       child: ListView.separated(
                         itemCount: _filtered.length,
-                        separatorBuilder: (_, _) =>
-                            const SizedBox(height: 12),
+                        separatorBuilder: (_, _) => const SizedBox(height: 12),
                         itemBuilder: (context, index) {
                           final a = _filtered[index];
                           final due = DateTime.parse(a['due_at'] as String);
@@ -914,9 +967,9 @@ class _AssignmentsPageState extends ConsumerState<AssignmentsPage> {
                                       Expanded(
                                         child: Text(
                                           a['title'] as String? ?? '',
-                                          style: Theme.of(
-                                            context,
-                                          ).textTheme.titleMedium,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .titleMedium,
                                         ),
                                       ),
                                       AppTheme.statusChip(

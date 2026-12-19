@@ -6,6 +6,7 @@ import 'package:intl/intl.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
+import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../services/leave_service.dart';
 import '../../widgets/app_shell.dart';
@@ -42,8 +43,21 @@ class _LeavePageState extends ConsumerState<LeavePage> {
 
   User? get _user => ref.watch(currentUserProvider);
 
-  bool get _canReview =>
-      _user?.role == AppRole.hod || _user?.role == AppRole.principal;
+  /// HOD, principal and administrator approve/reject. Teachers and
+  /// students must never review leave.
+  bool get _canReview {
+    final role = _user?.role;
+    return role != null && (role == AppRole.hod || AuthService.canManage(role));
+  }
+
+  /// Everyone except parents may apply for their own leave. Parents
+  /// are view-only (their linked child's leave).
+  bool get _canApply {
+    final role = _user?.role;
+    return role != null &&
+        role != AppRole.parent &&
+        AuthService.canWrite(role, AppModule.leave);
+  }
 
   bool get _isFaculty =>
       _user?.role == AppRole.teacher || _user?.role == AppRole.hod;
@@ -178,7 +192,10 @@ class _LeavePageState extends ConsumerState<LeavePage> {
 
   Future<void> _showApplyDialog() async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_canApply) {
+      _snack('Parent accounts cannot apply for leave.', isError: true);
+      return;
+    }
     final reasonController = TextEditingController();
     final formKey = GlobalKey<FormState>();
     final types = _isFaculty
@@ -265,9 +282,7 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                   const SizedBox(height: 12),
                   TextFormField(
                     controller: reasonController,
-                    decoration: const InputDecoration(
-                      labelText: 'Reason *',
-                    ),
+                    decoration: const InputDecoration(labelText: 'Reason *'),
                     maxLines: 3,
                     validator: (v) => (v == null || v.trim().isEmpty)
                         ? 'A reason is required.'
@@ -309,6 +324,13 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                   ? null
                   : () async {
                       if (!formKey.currentState!.validate()) return;
+                      if (endDate.isBefore(startDate)) {
+                        _snack(
+                          'The end date cannot be before the start date.',
+                          isError: true,
+                        );
+                        return;
+                      }
                       setDialogState(() => saving = true);
                       try {
                         await _service.applyLeave(
@@ -323,8 +345,10 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                         if (context.mounted) Navigator.of(context).pop(true);
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
-                        _snack('Could not submit the application: $e',
-                            isError: true);
+                        _snack(
+                          'Could not submit the application: $e',
+                          isError: true,
+                        );
                       }
                     },
               child: saving
@@ -351,7 +375,13 @@ class _LeavePageState extends ConsumerState<LeavePage> {
 
   Future<void> _showReviewDialog(Map<String, dynamic> leave) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_canReview) {
+      _snack(
+        'Only HOD, principal or administrator can review leave.',
+        isError: true,
+      );
+      return;
+    }
     final noteController = TextEditingController();
     final days = _daysOf(leave);
     final willGoToPrincipal =
@@ -397,14 +427,8 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                   initialValue: decision,
                   decoration: const InputDecoration(labelText: 'Decision'),
                   items: const [
-                    DropdownMenuItem(
-                      value: 'approved',
-                      child: Text('Approve'),
-                    ),
-                    DropdownMenuItem(
-                      value: 'rejected',
-                      child: Text('Reject'),
-                    ),
+                    DropdownMenuItem(value: 'approved', child: Text('Approve')),
+                    DropdownMenuItem(value: 'rejected', child: Text('Reject')),
                   ],
                   onChanged: (v) =>
                       setDialogState(() => decision = v ?? 'approved'),
@@ -458,16 +482,18 @@ class _LeavePageState extends ConsumerState<LeavePage> {
   @override
   Widget build(BuildContext context) {
     final tabs = <Tab>[
-      const Tab(text: 'My Leave'),
+      Tab(text: _canApply ? 'My Leave' : "Child's Leave"),
       if (_canReview) const Tab(text: 'Review'),
     ];
     return AppShell(
       title: 'Leave',
-      floatingActionButton: FloatingActionButton(
-        onPressed: _showApplyDialog,
-        tooltip: 'Apply for leave',
-        child: const Icon(Icons.add),
-      ),
+      floatingActionButton: _canApply
+          ? FloatingActionButton(
+              onPressed: _showApplyDialog,
+              tooltip: 'Apply for leave',
+              child: const Icon(Icons.add),
+            )
+          : null,
       body: DefaultTabController(
         length: tabs.length,
         child: Column(
@@ -522,18 +548,28 @@ class _LeavePageState extends ConsumerState<LeavePage> {
       padding: AppTheme.pagePadding,
       child: Column(
         children: [
-          AppTheme.card(
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
-              children: [
-                _CountChip(label: 'Total', value: _counts['total'] ?? 0),
-                _CountChip(label: 'Pending', value: _counts['pending'] ?? 0),
-                _CountChip(label: 'Approved', value: _counts['approved'] ?? 0),
-                _CountChip(label: 'Rejected', value: _counts['rejected'] ?? 0),
-              ],
+          // Counts are the applicant's own; parents (view-only, seeing
+          // their child's leave) would see misleading zeroes.
+          if (_canApply) ...[
+            AppTheme.card(
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: [
+                  _CountChip(label: 'Total', value: _counts['total'] ?? 0),
+                  _CountChip(label: 'Pending', value: _counts['pending'] ?? 0),
+                  _CountChip(
+                    label: 'Approved',
+                    value: _counts['approved'] ?? 0,
+                  ),
+                  _CountChip(
+                    label: 'Rejected',
+                    value: _counts['rejected'] ?? 0,
+                  ),
+                ],
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
+            const SizedBox(height: 12),
+          ],
           TextField(
             controller: _searchController,
             decoration: const InputDecoration(
@@ -576,8 +612,7 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                       itemBuilder: (context, index) {
                         final l = _filteredLeaves[index];
                         final status = l['status'] as String? ?? 'pending';
-                        final isOwn =
-                            l['applicant_user_id'] == _user?.id;
+                        final isOwn = l['applicant_user_id'] == _user?.id;
                         return AppTheme.card(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -587,9 +622,9 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                                   Expanded(
                                     child: Text(
                                       '${l['leave_type']} leave • ${_daysOf(l)} day(s)',
-                                      style: Theme.of(
-                                        context,
-                                      ).textTheme.titleMedium,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .titleMedium,
                                     ),
                                   ),
                                   AppTheme.statusChip(
@@ -611,9 +646,7 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                                   color: AppTheme.textSecondary,
                                 ),
                               ),
-                              Text(
-                                'Reason: ${l['reason']}',
-                              ),
+                              Text('Reason: ${l['reason']}'),
                               Text(
                                 _stageLabel(l),
                                 style: const TextStyle(
@@ -634,10 +667,13 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                                     color: AppTheme.textSecondary,
                                   ),
                                 ),
-                              if (status == 'pending' && isOwn) ...[
+                              if (status == 'pending' &&
+                                  isOwn &&
+                                  _canApply) ...[
                                 const SizedBox(height: 8),
                                 OutlinedButton(
                                   onPressed: () async {
+                                    if (!_canApply) return;
                                     final confirmed = await _confirm(
                                       'Cancel application?',
                                       'This withdraws your leave application.',
@@ -651,8 +687,10 @@ class _LeavePageState extends ConsumerState<LeavePage> {
                                       _snack('Application cancelled.');
                                       await _load();
                                     } on Exception catch (e) {
-                                      _snack('Could not cancel: $e',
-                                          isError: true);
+                                      _snack(
+                                        'Could not cancel: $e',
+                                        isError: true,
+                                      );
                                     }
                                   },
                                   child: const Text('Cancel application'),
@@ -746,14 +784,8 @@ class _CountChip extends StatelessWidget {
   Widget build(BuildContext context) {
     return Column(
       children: [
-        Text(
-          '$value',
-          style: Theme.of(context).textTheme.headlineMedium,
-        ),
-        Text(
-          label,
-          style: const TextStyle(color: AppTheme.textSecondary),
-        ),
+        Text('$value', style: Theme.of(context).textTheme.headlineMedium),
+        Text(label, style: const TextStyle(color: AppTheme.textSecondary)),
       ],
     );
   }

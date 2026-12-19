@@ -52,7 +52,12 @@ class _FieldSpec {
   final bool isNumber;
   final bool isBool;
 
-  const _FieldSpec(this.key, this.label, {this.isNumber = false, this.isBool = false});
+  const _FieldSpec(
+    this.key,
+    this.label, {
+    this.isNumber = false,
+    this.isBool = false,
+  });
 }
 
 const List<_AreaConfig> _areas = [
@@ -65,7 +70,10 @@ const List<_AreaConfig> _areas = [
       _FieldSpec('roll_number', 'Roll number'),
       _FieldSpec('guardian_name', 'Guardian name'),
       _FieldSpec('guardian_phone', 'Guardian phone'),
-      _FieldSpec('admission_status', 'Status (enrolled/suspended/alumni/transferred)'),
+      _FieldSpec(
+        'admission_status',
+        'Status (enrolled/suspended/alumni/transferred)',
+      ),
     ],
     createHint: 'Create students from the Students module.',
   ),
@@ -113,10 +121,7 @@ const List<_AreaConfig> _areas = [
     icon: Icons.account_balance_outlined,
     table: 'departments',
     displayField: 'name',
-    fields: [
-      _FieldSpec('name', 'Name'),
-      _FieldSpec('code', 'Code'),
-    ],
+    fields: [_FieldSpec('name', 'Name'), _FieldSpec('code', 'Code')],
     canCreate: true,
   ),
   _AreaConfig(
@@ -285,10 +290,7 @@ const List<_AreaConfig> _areas = [
     icon: Icons.notifications_outlined,
     table: 'notifications',
     displayField: 'title',
-    fields: [
-      _FieldSpec('title', 'Title'),
-      _FieldSpec('body', 'Body'),
-    ],
+    fields: [_FieldSpec('title', 'Title'), _FieldSpec('body', 'Body')],
   ),
   _AreaConfig(
     label: 'Backup',
@@ -312,11 +314,11 @@ const List<_AreaConfig> _areas = [
 
 class _AdminPageState extends State<AdminPage> {
   int _selectedArea = -1; // -1 = grid, -2 = audit history, -3 = security
-  User get _user => AuthService.instance.currentUser!;
 
   @override
   Widget build(BuildContext context) {
-    if (_user.role != AppRole.principal) {
+    // Principal only by design — administrators do not get this page.
+    if (AuthService.instance.currentUser?.role != AppRole.principal) {
       return AppShell(
         title: 'Admin',
         body: Padding(
@@ -353,7 +355,9 @@ class _AdminPageState extends State<AdminPage> {
     if (_selectedArea == -2) {
       return AppShell(
         title: 'Audit History',
-        body: _AuditHistoryView(onBack: () => setState(() => _selectedArea = -1)),
+        body: _AuditHistoryView(
+          onBack: () => setState(() => _selectedArea = -1),
+        ),
       );
     }
     if (_selectedArea == -3) {
@@ -381,7 +385,7 @@ class _AdminPageState extends State<AdminPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'All 24 control areas. Deleting archives a record — '
+              'All control areas. Deleting archives a record — '
               'nothing is permanently removed, and archived records can '
               'be restored.',
               style: TextStyle(color: AppTheme.textSecondary),
@@ -505,6 +509,8 @@ class _AreaManagerState extends State<_AreaManager> {
   Map<String, Map<String, dynamic>> _usersById = {};
 
   User get _user => AuthService.instance.currentUser!;
+  bool get _isPrincipal =>
+      AuthService.instance.currentUser?.role == AppRole.principal;
 
   @override
   void initState() {
@@ -601,6 +607,10 @@ class _AreaManagerState extends State<_AreaManager> {
   }
 
   Future<void> _archive(Map<String, dynamic> row) async {
+    if (!_isPrincipal) {
+      _snack('Only the Principal can archive records.', isError: true);
+      return;
+    }
     final ok = await _confirm(
       'Archive record',
       'Archive "${_displayFor(row)}"? It stays restorable.',
@@ -610,10 +620,7 @@ class _AreaManagerState extends State<_AreaManager> {
       await DatabaseService.instance.update(
         widget.area.table,
         row['id'] as String,
-        {
-          'is_deleted': true,
-          'deleted_at': DateTime.now().toIso8601String(),
-        },
+        {'is_deleted': true, 'deleted_at': DateTime.now().toIso8601String()},
       );
       await AuditService.instance.logChange(
         user: _user,
@@ -631,6 +638,10 @@ class _AreaManagerState extends State<_AreaManager> {
   }
 
   Future<void> _restore(Map<String, dynamic> row) async {
+    if (!_isPrincipal) {
+      _snack('Only the Principal can restore records.', isError: true);
+      return;
+    }
     try {
       await DatabaseService.instance.update(
         widget.area.table,
@@ -653,12 +664,14 @@ class _AreaManagerState extends State<_AreaManager> {
   }
 
   Future<void> _openEditor({Map<String, dynamic>? existing}) async {
+    if (!_isPrincipal) {
+      _snack('Only the Principal can edit records here.', isError: true);
+      return;
+    }
     final saved = await showDialog<bool>(
       context: context,
-      builder: (context) => _RecordEditorDialog(
-        area: widget.area,
-        existing: existing,
-      ),
+      builder: (context) =>
+          _RecordEditorDialog(area: widget.area, existing: existing),
     );
     if (saved == true) await _load();
   }
@@ -705,7 +718,9 @@ class _AreaManagerState extends State<_AreaManager> {
             onPressed: () => Navigator.of(context).pop(),
             child: const Text('Close'),
           ),
-          if (widget.area.fields.isNotEmpty)
+          if (_isPrincipal &&
+              row['is_deleted'] != true &&
+              widget.area.fields.isNotEmpty)
             ElevatedButton(
               onPressed: () {
                 Navigator.of(context).pop();
@@ -738,8 +753,7 @@ class _AreaManagerState extends State<_AreaManager> {
                 style: Theme.of(context).textTheme.titleMedium,
               ),
               TextButton(
-                onPressed: () =>
-                    setState(() => _showArchived = !_showArchived),
+                onPressed: () => setState(() => _showArchived = !_showArchived),
                 child: Text(_showArchived ? 'Hide archived' : 'Show archived'),
               ),
             ],
@@ -753,7 +767,7 @@ class _AreaManagerState extends State<_AreaManager> {
               style: const TextStyle(color: AppTheme.textSecondary),
             ),
           ),
-        if (widget.area.canCreate)
+        if (_isPrincipal && widget.area.canCreate)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
             child: SizedBox(
@@ -769,91 +783,88 @@ class _AreaManagerState extends State<_AreaManager> {
           child: _loading
               ? const Center(child: CircularProgressIndicator())
               : _error != null
-                  ? Center(
-                      child: Padding(
-                        padding: AppTheme.pagePadding,
-                        child: Text(
-                          _error!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: AppTheme.error),
-                        ),
-                      ),
-                    )
-                  : rows.isEmpty
-                      ? const Center(
-                          child: Text(
-                            'No records in this area yet.',
-                            style: TextStyle(color: AppTheme.textSecondary),
-                          ),
-                        )
-                      : ListView.builder(
-                          padding: AppTheme.pagePadding,
-                          itemCount: rows.length,
-                          itemBuilder: (context, index) {
-                            final row = rows[index];
-                            final archived = row['is_deleted'] == true;
-                            return Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: AppTheme.card(
-                                child: InkWell(
-                                  onTap: () => _showDetails(row),
-                                  child: Row(
-                                    children: [
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              _displayFor(row),
-                                              style: Theme.of(
-                                                context,
-                                              ).textTheme.titleMedium,
-                                            ),
-                                            Text(
-                                              'ID: ${row['id']}',
-                                              style: const TextStyle(
-                                                color: AppTheme.textSecondary,
-                                                fontSize: 12,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
+              ? Center(
+                  child: Padding(
+                    padding: AppTheme.pagePadding,
+                    child: Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                  ),
+                )
+              : rows.isEmpty
+              ? const Center(
+                  child: Text(
+                    'No records in this area yet.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  ),
+                )
+              : ListView.builder(
+                  padding: AppTheme.pagePadding,
+                  itemCount: rows.length,
+                  itemBuilder: (context, index) {
+                    final row = rows[index];
+                    final archived = row['is_deleted'] == true;
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: AppTheme.card(
+                        child: InkWell(
+                          onTap: () => _showDetails(row),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      _displayFor(row),
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .titleMedium,
+                                    ),
+                                    Text(
+                                      'ID: ${row['id']}',
+                                      style: const TextStyle(
+                                        color: AppTheme.textSecondary,
+                                        fontSize: 12,
                                       ),
-                                      if (archived)
-                                        AppTheme.statusChip(
-                                          'Archived',
-                                          AppTheme.textSecondary,
-                                        ),
-                                      if (!archived &&
-                                          widget.area.fields.isNotEmpty)
-                                        TextButton(
-                                          onPressed: () =>
-                                              _openEditor(existing: row),
-                                          child: const Text('Edit'),
-                                        ),
-                                      if (!archived)
-                                        TextButton(
-                                          onPressed: () => _archive(row),
-                                          child: const Text(
-                                            'Archive',
-                                            style: TextStyle(
-                                              color: AppTheme.error,
-                                            ),
-                                          ),
-                                        )
-                                      else
-                                        TextButton(
-                                          onPressed: () => _restore(row),
-                                          child: const Text('Restore'),
-                                        ),
-                                    ],
-                                  ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            );
-                          },
+                              if (archived)
+                                AppTheme.statusChip(
+                                  'Archived',
+                                  AppTheme.textSecondary,
+                                ),
+                              if (_isPrincipal &&
+                                  !archived &&
+                                  widget.area.fields.isNotEmpty)
+                                TextButton(
+                                  onPressed: () => _openEditor(existing: row),
+                                  child: const Text('Edit'),
+                                ),
+                              if (_isPrincipal && !archived)
+                                TextButton(
+                                  onPressed: () => _archive(row),
+                                  child: const Text(
+                                    'Archive',
+                                    style: TextStyle(color: AppTheme.error),
+                                  ),
+                                )
+                              else if (_isPrincipal)
+                                TextButton(
+                                  onPressed: () => _restore(row),
+                                  child: const Text('Restore'),
+                                ),
+                            ],
+                          ),
                         ),
+                      ),
+                    );
+                  },
+                ),
         ),
       ],
     );
@@ -894,8 +905,7 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
     _bools = {};
     for (final field in widget.area.fields) {
       if (field.isBool) {
-        _bools[field.key] =
-            widget.existing?[field.key] as bool? ?? false;
+        _bools[field.key] = widget.existing?[field.key] as bool? ?? false;
       } else {
         _controllers[field.key] = TextEditingController(
           text: widget.existing?[field.key]?.toString() ?? '',
@@ -912,14 +922,19 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
         widget.area.table != 'syllabus_units') {
       return;
     }
-    final db = DatabaseService.instance;
-    final departments = await db.fetchAll('departments');
-    final subjects = await db.fetchAll('subjects');
-    if (!mounted) return;
-    setState(() {
-      _departments = departments;
-      _subjects = subjects;
-    });
+    try {
+      final db = DatabaseService.instance;
+      final departments = await db.fetchAll('departments');
+      final subjects = await db.fetchAll('subjects');
+      if (!mounted) return;
+      setState(() {
+        _departments = departments;
+        _subjects = subjects;
+      });
+    } on Exception catch (e) {
+      if (!mounted) return;
+      setState(() => _saveError = 'Could not load options: $e');
+    }
   }
 
   @override
@@ -931,6 +946,10 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
   }
 
   Future<void> _save() async {
+    if (AuthService.instance.currentUser?.role != AppRole.principal) {
+      setState(() => _saveError = 'Only the Principal can save records here.');
+      return;
+    }
     if (!_formKey.currentState!.validate()) return;
     setState(() {
       _saving = true;
@@ -943,10 +962,17 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
       } else if (field.isNumber) {
         final text = _controllers[field.key]!.text.trim();
         changes[field.key] = text.isEmpty ? null : num.tryParse(text);
-      } else if (widget.area.table == 'app_settings' &&
-          field.key == 'value') {
-        final text = _controllers[field.key]!.text;
-        changes[field.key] = jsonDecode(text);
+      } else if (widget.area.table == 'app_settings' && field.key == 'value') {
+        final text = _controllers[field.key]!.text.trim();
+        try {
+          changes[field.key] = jsonDecode(text);
+        } on FormatException {
+          setState(() {
+            _saving = false;
+            _saveError = 'Value must be valid JSON, e.g. "text", 123 or true.';
+          });
+          return;
+        }
       } else {
         changes[field.key] = _controllers[field.key]!.text.trim();
       }
@@ -1000,9 +1026,7 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
           recordType: widget.area.table,
           recordId: widget.existing!['id'] as String,
           action: 'update',
-          oldValue: {
-            for (final k in changes.keys) k: widget.existing![k],
-          },
+          oldValue: {for (final k in changes.keys) k: widget.existing![k]},
           newValue: changes,
         );
       }
@@ -1028,12 +1052,20 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (widget.area.table == 'courses')
+              if (widget.area.table == 'courses') ...[
                 Padding(
                   padding: const EdgeInsets.only(bottom: 12),
                   child: DropdownButtonFormField<String>(
-                    initialValue: _departmentId,
-                    decoration: const InputDecoration(labelText: 'Department *'),
+                    // Only pass a value that exists in the loaded items;
+                    // options load asynchronously.
+                    key: ValueKey('dept-${_departments.length}'),
+                    initialValue:
+                        _departments.any((d) => d['id'] == _departmentId)
+                        ? _departmentId
+                        : null,
+                    decoration: const InputDecoration(
+                      labelText: 'Department *',
+                    ),
                     items: _departments
                         .map(
                           (d) => DropdownMenuItem<String>(
@@ -1046,11 +1078,24 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
                     validator: (v) => v == null ? 'Required' : null,
                   ),
                 ),
-              if (widget.area.table == 'syllabus_units')
+                if (_departments.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 12),
+                    child: Text(
+                      'No departments yet — create a department first, '
+                      'then add the course.',
+                      style: TextStyle(color: AppTheme.textSecondary),
+                    ),
+                  ),
+              ],
+              if (widget.area.table == 'syllabus_units') ...[
                 Padding(
                   padding: const EdgeInsets.only(bottom: 12),
                   child: DropdownButtonFormField<String>(
-                    initialValue: _subjectId,
+                    key: ValueKey('subj-${_subjects.length}'),
+                    initialValue: _subjects.any((s) => s['id'] == _subjectId)
+                        ? _subjectId
+                        : null,
                     decoration: const InputDecoration(labelText: 'Subject *'),
                     items: _subjects
                         .map(
@@ -1064,14 +1109,23 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
                     validator: (v) => v == null ? 'Required' : null,
                   ),
                 ),
+                if (_subjects.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 12),
+                    child: Text(
+                      'No subjects yet — subjects must exist before a '
+                      'syllabus unit can be added.',
+                      style: TextStyle(color: AppTheme.textSecondary),
+                    ),
+                  ),
+              ],
               for (final field in widget.area.fields)
                 if (field.isBool)
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     title: Text(field.label),
                     value: _bools[field.key] ?? false,
-                    onChanged: (v) =>
-                        setState(() => _bools[field.key] = v),
+                    onChanged: (v) => setState(() => _bools[field.key] = v),
                   )
                 else
                   Padding(
@@ -1080,20 +1134,48 @@ class _RecordEditorDialogState extends State<_RecordEditorDialog> {
                       controller: _controllers[field.key],
                       decoration: InputDecoration(labelText: field.label),
                       keyboardType: field.isNumber
-                          ? const TextInputType.numberWithOptions(
-                              decimal: true,
-                            )
+                          ? const TextInputType.numberWithOptions(decimal: true)
                           : TextInputType.text,
-                      maxLines: field.key == 'body' || field.key == 'description'
+                      maxLines:
+                          field.key == 'body' || field.key == 'description'
                           ? 3
                           : 1,
-                      validator: field.isNumber
-                          ? (v) => v != null &&
-                                  v.trim().isNotEmpty &&
-                                  num.tryParse(v.trim()) == null
-                              ? 'Enter a valid number'
-                              : null
-                          : null,
+                      validator: (v) {
+                        final text = v?.trim() ?? '';
+                        // Fields the database requires (NOT NULL) must
+                        // not be saved empty.
+                        const requiredKeys = {
+                          'name',
+                          'code',
+                          'label',
+                          'start_date',
+                          'end_date',
+                          'title',
+                          'body',
+                          'key',
+                          'value',
+                          'starts_at',
+                          'full_name',
+                          'email',
+                          'roll_number',
+                          'employee_id',
+                          'unit_number',
+                        };
+                        if (requiredKeys.contains(field.key) && text.isEmpty) {
+                          return 'Required';
+                        }
+                        if (field.isNumber &&
+                            text.isNotEmpty &&
+                            num.tryParse(text) == null) {
+                          return 'Enter a valid number';
+                        }
+                        if (field.key == 'email' &&
+                            text.isNotEmpty &&
+                            !text.contains('@')) {
+                          return 'Enter a valid email';
+                        }
+                        return null;
+                      },
                     ),
                   ),
               if (_saveError != null) ...[
@@ -1194,75 +1276,74 @@ class _AuditHistoryViewState extends State<_AuditHistoryView> {
           child: _loading
               ? const Center(child: CircularProgressIndicator())
               : _error != null
-                  ? Center(
-                      child: Padding(
-                        padding: AppTheme.pagePadding,
-                        child: Text(
-                          _error!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: AppTheme.error),
+              ? Center(
+                  child: Padding(
+                    padding: AppTheme.pagePadding,
+                    child: Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppTheme.error),
+                    ),
+                  ),
+                )
+              : _entries.isEmpty
+              ? const Center(
+                  child: Text(
+                    'No audit entries yet. Changes made in the '
+                    'app appear here.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  ),
+                )
+              : ListView.builder(
+                  padding: AppTheme.pagePadding,
+                  itemCount: _entries.length,
+                  itemBuilder: (context, index) {
+                    final e = _entries[index];
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: AppTheme.card(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    '${e['action']} • ${e['record_type']}',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleMedium,
+                                  ),
+                                ),
+                                AppTheme.statusChip(
+                                  e['approval_status'] as String? ?? 'approved',
+                                  AppTheme.success,
+                                ),
+                              ],
+                            ),
+                            Text(
+                              'Record: ${e['record_id']}',
+                              style: const TextStyle(
+                                color: AppTheme.textSecondary,
+                              ),
+                            ),
+                            Text(
+                              'By ${e['user_role'] ?? '—'} '
+                              '(${e['user_id'] ?? '—'}) • '
+                              '${(e['created_at'] as String? ?? '').split('T').first}',
+                              style: const TextStyle(
+                                color: AppTheme.textSecondary,
+                              ),
+                            ),
+                            if (e['reason'] != null)
+                              Text('Reason: ${e['reason']}'),
+                          ],
                         ),
                       ),
-                    )
-                  : _entries.isEmpty
-                      ? const Center(
-                          child: Text(
-                            'No audit entries yet. Changes made in the '
-                            'app appear here.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: AppTheme.textSecondary),
-                          ),
-                        )
-                      : ListView.builder(
-                          padding: AppTheme.pagePadding,
-                          itemCount: _entries.length,
-                          itemBuilder: (context, index) {
-                            final e = _entries[index];
-                            return Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: AppTheme.card(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Row(
-                                      children: [
-                                        Expanded(
-                                          child: Text(
-                                            '${e['action']} • ${e['record_type']}',
-                                            style: Theme.of(
-                                              context,
-                                            ).textTheme.titleMedium,
-                                          ),
-                                        ),
-                                        AppTheme.statusChip(
-                                          e['approval_status'] as String? ??
-                                              'approved',
-                                          AppTheme.success,
-                                        ),
-                                      ],
-                                    ),
-                                    Text(
-                                      'Record: ${e['record_id']}',
-                                      style: const TextStyle(
-                                        color: AppTheme.textSecondary,
-                                      ),
-                                    ),
-                                    Text(
-                                      'By ${e['user_role'] ?? '—'} '
-                                      '(${e['user_id'] ?? '—'}) • '
-                                      '${(e['created_at'] as String? ?? '').split('T').first}',
-                                      style: const TextStyle(
-                                        color: AppTheme.textSecondary,
-                                      ),
-                                    ),
-                                    if (e['reason'] != null)
-                                      Text('Reason: ${e['reason']}'),
-                                  ],
-                                ),
-                              ),
-                            );
-                          },
-                        ),
+                    );
+                  },
+                ),
         ),
       ],
     );
@@ -1327,25 +1408,37 @@ class _SecurityViewState extends State<_SecurityView> {
   }
 
   Future<void> _toggleActive(Map<String, dynamic> userRow) async {
-    final active = userRow['is_active'] == true;
-    final error = await AuthService.instance.setAccountActive(
-      userRow['id'] as String,
-      !active,
-    );
-    if (error != null) {
-      _snack(error, isError: true);
+    if (AuthService.instance.currentUser?.role != AppRole.principal) {
+      _snack('Only the Principal can change account status.', isError: true);
       return;
     }
-    await AuditService.instance.logChange(
-      user: _user,
-      recordType: 'users',
-      recordId: userRow['id'] as String,
-      action: active ? 'deactivate' : 'activate',
-      oldValue: {'is_active': active},
-      newValue: {'is_active': !active},
-    );
-    _snack('Account ${active ? 'deactivated' : 'activated'}.');
-    await _load();
+    if (userRow['id'] == _user.id) {
+      _snack('You cannot deactivate your own account.', isError: true);
+      return;
+    }
+    final active = userRow['is_active'] == true;
+    try {
+      final error = await AuthService.instance.setAccountActive(
+        userRow['id'] as String,
+        !active,
+      );
+      if (error != null) {
+        _snack(error, isError: true);
+        return;
+      }
+      await AuditService.instance.logChange(
+        user: _user,
+        recordType: 'users',
+        recordId: userRow['id'] as String,
+        action: active ? 'deactivate' : 'activate',
+        oldValue: {'is_active': active},
+        newValue: {'is_active': !active},
+      );
+      _snack('Account ${active ? 'deactivated' : 'activated'}.');
+      await _load();
+    } on Exception catch (e) {
+      _snack('Could not update the account: $e', isError: true);
+    }
   }
 
   @override
@@ -1353,138 +1446,141 @@ class _SecurityViewState extends State<_SecurityView> {
     return _loading
         ? const Center(child: CircularProgressIndicator())
         : _error != null
-            ? Center(
-                child: Padding(
-                  padding: AppTheme.pagePadding,
-                  child: Text(
-                    _error!,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(color: AppTheme.error),
-                  ),
-                ),
-              )
-            : SingleChildScrollView(
-                padding: AppTheme.pagePadding,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+        ? Center(
+            child: Padding(
+              padding: AppTheme.pagePadding,
+              child: Text(
+                _error!,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: AppTheme.error),
+              ),
+            ),
+          )
+        : SingleChildScrollView(
+            padding: AppTheme.pagePadding,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
                   children: [
-                    Row(
-                      children: [
-                        TextButton.icon(
-                          onPressed: widget.onBack,
-                          icon: const Icon(Icons.arrow_back),
-                          label: const Text('All areas'),
-                        ),
-                      ],
+                    TextButton.icon(
+                      onPressed: widget.onBack,
+                      icon: const Icon(Icons.arrow_back),
+                      label: const Text('All areas'),
                     ),
-                    Text(
-                      'User accounts (${_users.length})',
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                    const SizedBox(height: 8),
-                    for (final u in _users)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: AppTheme.card(
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      u['full_name'] as String? ?? '',
-                                      style: Theme.of(
-                                        context,
-                                      ).textTheme.titleMedium,
-                                    ),
-                                    Text(
-                                      '${u['email']} • ${u['role']}',
-                                      style: const TextStyle(
-                                        color: AppTheme.textSecondary,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              AppTheme.statusChip(
-                                u['is_active'] == true ? 'Active' : 'Deactivated',
-                                u['is_active'] == true
-                                    ? AppTheme.success
-                                    : AppTheme.error,
-                              ),
-                              const SizedBox(width: 8),
-                              TextButton(
-                                onPressed: u['id'] == _user.id
-                                    ? null
-                                    : () => _toggleActive(u),
-                                child: Text(
-                                  u['is_active'] == true
-                                      ? 'Deactivate'
-                                      : 'Activate',
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Login history (${_history.length})',
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                    const SizedBox(height: 8),
-                    if (_history.isEmpty)
-                      const Text(
-                        'No login attempts recorded yet.',
-                        style: TextStyle(color: AppTheme.textSecondary),
-                      )
-                    else
-                      for (final h in _history.take(20))
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: AppTheme.card(
-                            child: Row(
+                  ],
+                ),
+                Text(
+                  'User accounts (${_users.length})',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 8),
+                if (_users.isEmpty)
+                  const Text(
+                    'No user accounts found.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  ),
+                for (final u in _users)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: AppTheme.card(
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Icon(
-                                  h.success
-                                      ? Icons.check_circle
-                                      : Icons.cancel_outlined,
-                                  color: h.success
-                                      ? AppTheme.success
-                                      : AppTheme.error,
+                                Text(
+                                  u['full_name'] as String? ?? '',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleMedium,
                                 ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(h.email),
-                                      Text(
-                                        DateFormat(
-                                          'd MMM yyyy, h:mm a',
-                                        ).format(h.at),
-                                        style: const TextStyle(
-                                          color: AppTheme.textSecondary,
-                                        ),
-                                      ),
-                                      if (h.reason != null)
-                                        Text(
-                                          h.reason!,
-                                          style: const TextStyle(
-                                            color: AppTheme.textSecondary,
-                                          ),
-                                        ),
-                                    ],
+                                Text(
+                                  '${u['email']} • ${u['role']}',
+                                  style: const TextStyle(
+                                    color: AppTheme.textSecondary,
                                   ),
                                 ),
                               ],
                             ),
                           ),
-                        ),
-                  ],
+                          AppTheme.statusChip(
+                            u['is_active'] == true ? 'Active' : 'Deactivated',
+                            u['is_active'] == true
+                                ? AppTheme.success
+                                : AppTheme.error,
+                          ),
+                          const SizedBox(width: 8),
+                          TextButton(
+                            onPressed: u['id'] == _user.id
+                                ? null
+                                : () => _toggleActive(u),
+                            child: Text(
+                              u['is_active'] == true
+                                  ? 'Deactivate'
+                                  : 'Activate',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 16),
+                Text(
+                  'Login history (${_history.length})',
+                  style: Theme.of(context).textTheme.titleLarge,
                 ),
-              );
+                const SizedBox(height: 8),
+                if (_history.isEmpty)
+                  const Text(
+                    'No login attempts recorded yet.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  )
+                else
+                  for (final h in _history.take(20))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: AppTheme.card(
+                        child: Row(
+                          children: [
+                            Icon(
+                              h.success
+                                  ? Icons.check_circle
+                                  : Icons.cancel_outlined,
+                              color: h.success
+                                  ? AppTheme.success
+                                  : AppTheme.error,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(h.email),
+                                  Text(
+                                    DateFormat('d MMM yyyy, h:mm a')
+                                        .format(h.at),
+                                    style: const TextStyle(
+                                      color: AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                  if (h.reason != null)
+                                    Text(
+                                      h.reason!,
+                                      style: const TextStyle(
+                                        color: AppTheme.textSecondary,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+              ],
+            ),
+          );
   }
 }

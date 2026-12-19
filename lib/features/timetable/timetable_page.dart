@@ -11,11 +11,12 @@ import '../../widgets/app_shell.dart';
 
 /// Lecture scheduler / timetable.
 ///
-/// Create / edit / cancel / reschedule lectures with conflict detection
-/// for teacher, classroom AND division — a conflicting lecture is
-/// blocked, never saved. Daily, weekly and monthly views. Students see
-/// only their own division, parents their child's division, teachers
-/// their own lectures, HODs their department.
+/// Principal, administrator and HOD create / edit / cancel / reschedule
+/// lectures with conflict detection for teacher, classroom AND division —
+/// a conflicting lecture is blocked, never saved. Daily, weekly and
+/// monthly views. Teachers, students and parents get a read-only view:
+/// students see only their own division, parents their child's division,
+/// teachers their own lectures, HODs their department.
 class TimetablePage extends ConsumerStatefulWidget {
   const TimetablePage({super.key});
 
@@ -101,8 +102,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
         _users = results[5];
         _classrooms = results[6];
         _myTeacher = myTeacher;
-        if ((user?.role == AppRole.student ||
-                user?.role == AppRole.parent) &&
+        if ((user?.role == AppRole.student || user?.role == AppRole.parent) &&
             myStudent != null) {
           _divisionId = myStudent['division_id'] as String?;
         }
@@ -138,12 +138,11 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
     return _teacherFilterId;
   }
 
+  /// Only principal, administrator and HOD manage the timetable.
+  /// Teachers, students and parents get a read-only view.
   bool get _canManage {
     final role = _user?.role;
-    return role == AppRole.principal ||
-        role == AppRole.administrator ||
-        role == AppRole.hod ||
-        role == AppRole.teacher;
+    return role != null && AuthService.canWrite(role, AppModule.timetable);
   }
 
   List<Map<String, dynamic>> get _scopedLectures {
@@ -179,7 +178,9 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
       }).toList();
     }
     rows.sort((a, b) {
-      final byDay = (a['day_of_week'] as int).compareTo(b['day_of_week'] as int);
+      final byDay = (a['day_of_week'] as int).compareTo(
+        b['day_of_week'] as int,
+      );
       if (byDay != 0) return byDay;
       return (a['start_time'] as String).compareTo(b['start_time'] as String);
     });
@@ -294,21 +295,23 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
 
   Future<void> _openLectureForm({Map<String, dynamic>? existing}) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_canManage) return;
     String? subjectId = (existing?['subject_id'] as String?);
-    String? teacherId = (existing?['teacher_id'] as String?) ??
+    String? teacherId =
+        (existing?['teacher_id'] as String?) ??
         (_user?.role == AppRole.teacher
             ? (_myTeacher?['id'] as String?)
             : null);
-    String? divisionId =
-        (existing?['division_id'] as String?) ?? _divisionId;
+    String? divisionId = (existing?['division_id'] as String?) ?? _divisionId;
     String classroomName = existing == null
         ? ''
         : _classroomName(existing['classroom_id'] as String?);
     int dayOfWeek = existing?['day_of_week'] as int? ?? _selectedDate.weekday;
-    TimeOfDay start = _parseTime(existing?['start_time'] as String?) ??
+    TimeOfDay start =
+        _parseTime(existing?['start_time'] as String?) ??
         const TimeOfDay(hour: 9, minute: 0);
-    TimeOfDay end = _parseTime(existing?['end_time'] as String?) ??
+    TimeOfDay end =
+        _parseTime(existing?['end_time'] as String?) ??
         const TimeOfDay(hour: 10, minute: 0);
     String sessionType =
         existing?['session_type'] as String? ?? SessionType.lecture;
@@ -338,8 +341,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
                         )
                         .toList(),
                     onChanged: (v) => setDialogState(() => subjectId = v),
-                    validator: (v) =>
-                        v == null ? 'Select a subject.' : null,
+                    validator: (v) => v == null ? 'Select a subject.' : null,
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
@@ -354,8 +356,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
                         )
                         .toList(),
                     onChanged: (v) => setDialogState(() => teacherId = v),
-                    validator: (v) =>
-                        v == null ? 'Select a teacher.' : null,
+                    validator: (v) => v == null ? 'Select a teacher.' : null,
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
@@ -370,8 +371,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
                         )
                         .toList(),
                     onChanged: (v) => setDialogState(() => divisionId = v),
-                    validator: (v) =>
-                        v == null ? 'Select a division.' : null,
+                    validator: (v) => v == null ? 'Select a division.' : null,
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
@@ -400,7 +400,9 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
                     initialValue: sessionType,
-                    decoration: const InputDecoration(labelText: 'Session type'),
+                    decoration: const InputDecoration(
+                      labelText: 'Session type',
+                    ),
                     items: SessionType.all
                         .map(
                           (t) => DropdownMenuItem(
@@ -517,13 +519,13 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
 
   Future<void> _cancelLecture(Map<String, dynamic> lecture) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_canManage) return;
     final ok = await _confirm(
       'Cancel lecture',
       'Cancel ${_subjectLabel(lecture['subject_id'] as String)} on '
-      '${TimetableService.weekdayName(lecture['day_of_week'] as int)} '
-      '${lecture['start_time']}–${lecture['end_time']}? Students and the '
-      'teacher will be notified.',
+          '${TimetableService.weekdayName(lecture['day_of_week'] as int)} '
+          '${lecture['start_time']}–${lecture['end_time']}? Students and the '
+          'teacher will be notified.',
     );
     if (!ok) return;
     try {
@@ -730,9 +732,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
                 final picked = await showDatePicker(
                   context: context,
                   initialDate: _selectedDate,
-                  firstDate: DateTime.now().subtract(
-                    const Duration(days: 180),
-                  ),
+                  firstDate: DateTime.now().subtract(const Duration(days: 180)),
                   lastDate: DateTime.now().add(const Duration(days: 180)),
                 );
                 if (picked != null) {
@@ -766,9 +766,9 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
             style: Theme.of(context).textTheme.titleMedium,
           ),
           const SizedBox(height: 8),
-          ...lectures.where((l) => l['day_of_week'] == day).map(
-            (l) => _lectureCard(l),
-          ),
+          ...lectures
+              .where((l) => l['day_of_week'] == day)
+              .map((l) => _lectureCard(l)),
           if (lectures.where((l) => l['day_of_week'] == day).isEmpty)
             const Padding(
               padding: EdgeInsets.only(bottom: 12),
@@ -853,9 +853,7 @@ class _TimetablePageState extends ConsumerState<TimetablePage> {
 
   Widget _lectureCard(Map<String, dynamic> lecture) {
     final sessionType = lecture['session_type'] as String? ?? 'lecture';
-    final dateSuffix = lecture['date'] != null
-        ? ' • ${lecture['date']}'
-        : '';
+    final dateSuffix = lecture['date'] != null ? ' • ${lecture['date']}' : '';
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: AppTheme.card(

@@ -39,10 +39,10 @@ class _TeachersPageState extends State<TeachersPage> {
   List<Map<String, dynamic>> _academicYears = [];
 
   User get _user => AuthService.instance.currentUser!;
-  bool get _canEdit =>
-      _user.role == AppRole.principal ||
-      _user.role == AppRole.administrator ||
-      _user.role == AppRole.hod;
+
+  /// Principal / Administrator / HOD manage faculty; teacher, student
+  /// and parent are read-only here.
+  bool get _canEdit => AuthService.canWrite(_user.role, AppModule.faculty);
 
   @override
   void initState() {
@@ -103,7 +103,9 @@ class _TeachersPageState extends State<TeachersPage> {
       rows = rows.where((r) => r['is_deleted'] != true).toList();
     }
     if (_departmentFilter != null) {
-      rows = rows.where((r) => r['department_id'] == _departmentFilter).toList();
+      rows = rows
+          .where((r) => r['department_id'] == _departmentFilter)
+          .toList();
     }
     if (_query.isNotEmpty) {
       rows = rows.where((r) => TeacherService.matchesQuery(r, _query)).toList();
@@ -136,6 +138,17 @@ class _TeachersPageState extends State<TeachersPage> {
     );
   }
 
+  /// Defence in depth: write handlers re-check permission even though
+  /// their buttons are already hidden for read-only roles.
+  bool _guardWrite() {
+    if (_canEdit) return true;
+    _snack(
+      'You do not have permission to change faculty records.',
+      isError: true,
+    );
+    return false;
+  }
+
   Future<bool> _confirm(String title, String body) async {
     final result = await showDialog<bool>(
       context: context,
@@ -158,11 +171,16 @@ class _TeachersPageState extends State<TeachersPage> {
   }
 
   Future<void> _openForm({Map<String, dynamic>? existing}) async {
+    if (!_guardWrite()) return;
+    // HOD manages only their own department.
+    final departments = _user.role == AppRole.hod && _user.departmentId != null
+        ? _departments.where((d) => d['id'] == _user.departmentId).toList()
+        : _departments;
     final saved = await showDialog<bool>(
       context: context,
       builder: (context) => _TeacherFormDialog(
         existing: existing,
-        departments: _departments,
+        departments: departments,
         existingEmployeeIds: _teachers
             .map((t) => t['employee_id'] as String?)
             .whereType<String>()
@@ -176,14 +194,18 @@ class _TeachersPageState extends State<TeachersPage> {
   }
 
   Future<void> _archive(Map<String, dynamic> row) async {
+    if (!_guardWrite()) return;
     final ok = await _confirm(
       'Archive faculty member',
       'Archive ${row['full_name']} (${row['employee_id']})? The record '
-      'is kept and can be restored later.',
+          'is kept and can be restored later.',
     );
     if (!ok) return;
     try {
-      await TeacherService.instance.archiveTeacher(actor: _user, teacherRow: row);
+      await TeacherService.instance.archiveTeacher(
+        actor: _user,
+        teacherRow: row,
+      );
       _snack('Faculty member archived.');
       await _load();
     } on Exception catch (e) {
@@ -192,8 +214,12 @@ class _TeachersPageState extends State<TeachersPage> {
   }
 
   Future<void> _restore(Map<String, dynamic> row) async {
+    if (!_guardWrite()) return;
     try {
-      await TeacherService.instance.restoreTeacher(actor: _user, teacherRow: row);
+      await TeacherService.instance.restoreTeacher(
+        actor: _user,
+        teacherRow: row,
+      );
       _snack('Faculty member restored.');
       await _load();
     } on Exception catch (e) {
@@ -202,69 +228,96 @@ class _TeachersPageState extends State<TeachersPage> {
   }
 
   Future<void> _assignSubject(Map<String, dynamic> teacher) async {
-    final currentYear = _academicYears.where((y) => y['is_current'] == true).toList();
+    if (!_guardWrite()) return;
+    if (_academicYears.isEmpty) {
+      _snack(
+        'No academic year available — add an academic year first.',
+        isError: true,
+      );
+      return;
+    }
+    final currentYear = _academicYears
+        .where((y) => y['is_current'] == true)
+        .toList();
     final yearId = currentYear.isEmpty
-        ? (_academicYears.isEmpty ? '' : _academicYears.first['id'] as String)
+        ? _academicYears.first['id'] as String
         : currentYear.first['id'] as String;
     final picked = await showDialog<(String, String)>(
       context: context,
       builder: (context) {
         String? subjectId;
         String? divisionId;
-        return AlertDialog(
-          title: Text('Assign subject — ${teacher['full_name']}'),
-          content: StatefulBuilder(
-            builder: (context, setDialogState) => Column(
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: Text('Assign subject — ${teacher['full_name']}'),
+            content: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                DropdownButtonFormField<String>(
-                  initialValue: subjectId,
-                  hint: const Text('Subject'),
-                  items: _subjects
-                      .map(
-                        (s) => DropdownMenuItem<String>(
-                          value: s['id'] as String,
-                          child: Text('${s['code']} — ${s['name']}'),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (v) => setDialogState(() => subjectId = v),
-                ),
+                if (_subjects.isEmpty)
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'No subjects available — add subjects first.',
+                      style: TextStyle(color: AppTheme.error),
+                    ),
+                  )
+                else
+                  DropdownButtonFormField<String>(
+                    initialValue: subjectId,
+                    hint: const Text('Subject'),
+                    items: _subjects
+                        .map(
+                          (s) => DropdownMenuItem<String>(
+                            value: s['id'] as String,
+                            child: Text('${s['code']} — ${s['name']}'),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setDialogState(() => subjectId = v),
+                  ),
                 const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  initialValue: divisionId,
-                  hint: const Text('Division'),
-                  items: _divisions
-                      .map(
-                        (d) => DropdownMenuItem<String>(
-                          value: d['id'] as String,
-                          child: Text(_divisionLabel(d['id'] as String)),
-                        ),
-                      )
-                      .toList(),
-                  onChanged: (v) => setDialogState(() => divisionId = v),
-                ),
+                if (_divisions.isEmpty)
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'No divisions available — add divisions first.',
+                      style: TextStyle(color: AppTheme.error),
+                    ),
+                  )
+                else
+                  DropdownButtonFormField<String>(
+                    initialValue: divisionId,
+                    hint: const Text('Division'),
+                    items: _divisions
+                        .map(
+                          (d) => DropdownMenuItem<String>(
+                            value: d['id'] as String,
+                            child: Text(_divisionLabel(d['id'] as String)),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) => setDialogState(() => divisionId = v),
+                  ),
               ],
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.of(context).pop(
-                subjectId == null || divisionId == null
-                    ? null
-                    : (subjectId!, divisionId!),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Cancel'),
               ),
-              child: const Text('Assign'),
-            ),
-          ],
+              ElevatedButton(
+                onPressed: subjectId == null || divisionId == null
+                    ? null
+                    : () =>
+                          Navigator.of(context).pop((subjectId!, divisionId!)),
+                child: const Text('Assign'),
+              ),
+            ],
+          ),
         );
       },
     );
-    if (picked == null || yearId.isEmpty) return;
+    if (picked == null) return;
     try {
       await TeacherService.instance.assignSubject(
         actor: _user,
@@ -281,6 +334,7 @@ class _TeachersPageState extends State<TeachersPage> {
   }
 
   Future<void> _removeAssignment(String assignmentId) async {
+    if (!_guardWrite()) return;
     final ok = await _confirm(
       'Remove assignment',
       'Remove this subject assignment from the teacher?',
@@ -332,11 +386,20 @@ class _TeachersPageState extends State<TeachersPage> {
             children: [
               _detail('Employee ID', teacher['employee_id'] as String? ?? '—'),
               _detail('Email', teacher['email'] as String? ?? '—'),
-              _detail('Department', _departmentName(teacher['department_id'] as String?)),
+              _detail(
+                'Department',
+                _departmentName(teacher['department_id'] as String?),
+              ),
               _detail('Designation', teacher['designation'] as String? ?? '—'),
-              _detail('Qualification', teacher['qualification'] as String? ?? '—'),
+              _detail(
+                'Qualification',
+                teacher['qualification'] as String? ?? '—',
+              ),
               _detail('Phone', teacher['phone'] as String? ?? '—'),
-              _detail('Joining date', teacher['joining_date'] as String? ?? '—'),
+              _detail(
+                'Joining date',
+                teacher['joining_date'] as String? ?? '—',
+              ),
               const SizedBox(height: 12),
               Text('Workload', style: Theme.of(context).textTheme.titleMedium),
               _detail('Assigned subjects', '${workload['subjects']}'),
@@ -350,7 +413,10 @@ class _TeachersPageState extends State<TeachersPage> {
                 '$logbookDays day(s) in the records',
               ),
               const SizedBox(height: 12),
-              Text('Assignments', style: Theme.of(context).textTheme.titleMedium),
+              Text(
+                'Assignments',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
               if (myAssignments.isEmpty)
                 const Text(
                   'No subject assignments yet.',
@@ -377,32 +443,43 @@ class _TeachersPageState extends State<TeachersPage> {
                         ),
                     ],
                   ),
-              const SizedBox(height: 12),
-              Text('Leave requests', style: Theme.of(context).textTheme.titleMedium),
-              if (myLeave.isEmpty)
-                const Text(
-                  'No leave requests.',
-                  style: TextStyle(color: AppTheme.textSecondary),
-                )
-              else
-                for (final l in myLeave)
-                  Text(
-                    '${l['leave_type']} • ${l['start_date']} to ${l['end_date']} '
-                    '• ${l['status']}',
-                  ),
-              const SizedBox(height: 12),
-              Text('Recent logbook', style: Theme.of(context).textTheme.titleMedium),
-              if (myLogbook.isEmpty)
-                const Text(
-                  'No logbook entries yet.',
-                  style: TextStyle(color: AppTheme.textSecondary),
-                )
-              else
-                for (final l in myLogbook)
-                  Text(
-                    '${l['date']}: ${l['topic_covered'] ?? '—'}',
-                    style: const TextStyle(color: AppTheme.textSecondary),
-                  ),
+              // Leave and logbook are private: only faculty managers
+              // (principal / administrator / HOD) or the teacher
+              // themselves may see them.
+              if (_canEdit || teacher['user_id'] == _user.id) ...[
+                const SizedBox(height: 12),
+                Text(
+                  'Leave requests',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                if (myLeave.isEmpty)
+                  const Text(
+                    'No leave requests.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  )
+                else
+                  for (final l in myLeave)
+                    Text(
+                      '${l['leave_type']} • ${l['start_date']} to ${l['end_date']} '
+                      '• ${l['status']}',
+                    ),
+                const SizedBox(height: 12),
+                Text(
+                  'Recent logbook',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                if (myLogbook.isEmpty)
+                  const Text(
+                    'No logbook entries yet.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  )
+                else
+                  for (final l in myLogbook)
+                    Text(
+                      '${l['date']}: ${l['topic_covered'] ?? '—'}',
+                      style: const TextStyle(color: AppTheme.textSecondary),
+                    ),
+              ],
             ],
           ),
         ),
@@ -461,132 +538,128 @@ class _TeachersPageState extends State<TeachersPage> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: AppTheme.pagePadding,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          _error!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: AppTheme.error),
-                        ),
-                        const SizedBox(height: 12),
-                        ElevatedButton(
-                          onPressed: _load,
-                          child: const Text('Retry'),
-                        ),
-                      ],
+          ? Center(
+              child: Padding(
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AppTheme.error),
                     ),
-                  ),
-                )
-              : RefreshIndicator(
-                  onRefresh: _load,
-                  child: SingleChildScrollView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: AppTheme.pagePadding,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        TextField(
-                          controller: _searchController,
-                          decoration: const InputDecoration(
-                            hintText: 'Search name, employee ID or email',
-                            prefixIcon: Icon(Icons.search),
-                          ),
-                          onChanged: (v) => setState(() => _query = v),
-                        ),
-                        const SizedBox(height: 12),
-                        Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12),
-                              decoration: BoxDecoration(
-                                color: AppTheme.surface,
-                                borderRadius: BorderRadius.circular(
-                                  AppTheme.buttonRadius,
-                                ),
-                                border: Border.all(color: AppTheme.border),
-                              ),
-                              child: DropdownButton<String>(
-                                value: _departmentFilter,
-                                hint: const Text('All departments'),
-                                underline: const SizedBox.shrink(),
-                                items: [
-                                  const DropdownMenuItem<String>(
-                                    child: Text('All departments'),
-                                  ),
-                                  ..._departments.map(
-                                    (d) => DropdownMenuItem<String>(
-                                      value: d['id'] as String,
-                                      child: Text(d['name'] as String),
-                                    ),
-                                  ),
-                                ],
-                                onChanged: (v) => setState(
-                                  () => _departmentFilter = v,
-                                ),
-                              ),
-                            ),
-                            const Spacer(),
-                            TextButton(
-                              onPressed: () => setState(
-                                () => _showArchived = !_showArchived,
-                              ),
-                              child: Text(
-                                _showArchived ? 'Hide archived' : 'Show archived',
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          '${rows.length} faculty member(s)',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 8),
-                        if (rows.isEmpty)
-                          AppTheme.card(
-                            child: const Center(
-                              child: Padding(
-                                padding: EdgeInsets.all(24),
-                                child: Text(
-                                  'No faculty match the current filters.',
-                                  style: TextStyle(
-                                    color: AppTheme.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          for (final row in rows)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: _TeacherTile(
-                                row: row,
-                                departmentName: _departmentName(
-                                  row['department_id'] as String?,
-                                ),
-                                workload: TeacherService.workloadFor(
-                                  row['id'] as String,
-                                  _assignments,
-                                  _schedules,
-                                ),
-                                canEdit: _canEdit,
-                                archived: row['is_deleted'] == true,
-                                onTap: () => _showDetails(row),
-                                onEdit: () => _openForm(existing: row),
-                                onAssign: () => _assignSubject(row),
-                                onArchive: () => _archive(row),
-                                onRestore: () => _restore(row),
-                              ),
-                            ),
-                      ],
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: _load,
+                      child: const Text('Retry'),
                     ),
-                  ),
+                  ],
                 ),
+              ),
+            )
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: AppTheme.pagePadding,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    TextField(
+                      controller: _searchController,
+                      decoration: const InputDecoration(
+                        hintText: 'Search name, employee ID or email',
+                        prefixIcon: Icon(Icons.search),
+                      ),
+                      onChanged: (v) => setState(() => _query = v),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          decoration: BoxDecoration(
+                            color: AppTheme.surface,
+                            borderRadius: BorderRadius.circular(
+                              AppTheme.buttonRadius,
+                            ),
+                            border: Border.all(color: AppTheme.border),
+                          ),
+                          child: DropdownButton<String>(
+                            value: _departmentFilter,
+                            hint: const Text('All departments'),
+                            underline: const SizedBox.shrink(),
+                            items: [
+                              const DropdownMenuItem<String>(
+                                child: Text('All departments'),
+                              ),
+                              ..._departments.map(
+                                (d) => DropdownMenuItem<String>(
+                                  value: d['id'] as String,
+                                  child: Text(d['name'] as String),
+                                ),
+                              ),
+                            ],
+                            onChanged: (v) =>
+                                setState(() => _departmentFilter = v),
+                          ),
+                        ),
+                        const Spacer(),
+                        TextButton(
+                          onPressed: () =>
+                              setState(() => _showArchived = !_showArchived),
+                          child: Text(
+                            _showArchived ? 'Hide archived' : 'Show archived',
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      '${rows.length} faculty member(s)',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 8),
+                    if (rows.isEmpty)
+                      AppTheme.card(
+                        child: const Center(
+                          child: Padding(
+                            padding: EdgeInsets.all(24),
+                            child: Text(
+                              'No faculty match the current filters.',
+                              style: TextStyle(color: AppTheme.textSecondary),
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      for (final row in rows)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: _TeacherTile(
+                            row: row,
+                            departmentName: _departmentName(
+                              row['department_id'] as String?,
+                            ),
+                            workload: TeacherService.workloadFor(
+                              row['id'] as String,
+                              _assignments,
+                              _schedules,
+                            ),
+                            canEdit: _canEdit,
+                            archived: row['is_deleted'] == true,
+                            onTap: () => _showDetails(row),
+                            onEdit: () => _openForm(existing: row),
+                            onAssign: () => _assignSubject(row),
+                            onArchive: () => _archive(row),
+                            onRestore: () => _restore(row),
+                          ),
+                        ),
+                  ],
+                ),
+              ),
+            ),
     );
   }
 }
@@ -686,7 +759,10 @@ class _TeacherTile extends StatelessWidget {
                   ),
                 ],
                 if (canEdit && archived)
-                  TextButton(onPressed: onRestore, child: const Text('Restore')),
+                  TextButton(
+                    onPressed: onRestore,
+                    child: const Text('Restore'),
+                  ),
               ],
             ),
           ],
@@ -750,8 +826,13 @@ class _TeacherFormDialogState extends State<_TeacherFormDialog> {
       text: e?['joining_date'] as String? ?? '',
     );
     _password = TextEditingController();
-    _departmentId =
+    // Only keep an id that exists in the option list, otherwise the
+    // dropdown throws on an initial value with no matching item.
+    final departmentId =
         e?['department_id'] as String? ?? widget.defaultDepartmentId;
+    _departmentId = widget.departments.any((d) => d['id'] == departmentId)
+        ? departmentId
+        : null;
   }
 
   @override
@@ -781,12 +862,18 @@ class _TeacherFormDialogState extends State<_TeacherFormDialog> {
   void _showGuidance(Map<String, dynamic> created) {
     final guidance = created['credential_guidance'] as String?;
     if (guidance == null || !mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(guidance)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(guidance)));
   }
 
   Future<void> _save() async {
+    if (!AuthService.canWrite(_user.role, AppModule.faculty)) {
+      setState(
+        () => _saveError =
+            'You do not have permission to change faculty records.',
+      );
+      return;
+    }
     if (!_formKey.currentState!.validate()) return;
     if (_departmentId == null) {
       setState(() => _saveError = 'Select a department.');
@@ -806,7 +893,9 @@ class _TeacherFormDialogState extends State<_TeacherFormDialog> {
           employeeId: _employeeId.text,
           departmentId: _departmentId!,
           designation: _designation.text.isEmpty ? null : _designation.text,
-          qualification: _qualification.text.isEmpty ? null : _qualification.text,
+          qualification: _qualification.text.isEmpty
+              ? null
+              : _qualification.text,
           phone: _phone.text.isEmpty ? null : _phone.text,
           joiningDate: _joiningDate.text.isEmpty ? null : _joiningDate.text,
           password: _password.text.isEmpty ? null : _password.text,
@@ -889,20 +978,29 @@ class _TeacherFormDialogState extends State<_TeacherFormDialog> {
                 ],
               ),
               const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: _departmentId,
-                decoration: const InputDecoration(labelText: 'Department *'),
-                items: widget.departments
-                    .map(
-                      (d) => DropdownMenuItem<String>(
-                        value: d['id'] as String,
-                        child: Text(d['name'] as String),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (v) => setState(() => _departmentId = v),
-                validator: (v) => v == null ? 'Required' : null,
-              ),
+              if (widget.departments.isEmpty)
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'No departments available — add departments first.',
+                    style: TextStyle(color: AppTheme.error),
+                  ),
+                )
+              else
+                DropdownButtonFormField<String>(
+                  initialValue: _departmentId,
+                  decoration: const InputDecoration(labelText: 'Department *'),
+                  items: widget.departments
+                      .map(
+                        (d) => DropdownMenuItem<String>(
+                          value: d['id'] as String,
+                          child: Text(d['name'] as String),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) => setState(() => _departmentId = v),
+                  validator: (v) => v == null ? 'Required' : null,
+                ),
               const SizedBox(height: 12),
               TextFormField(
                 controller: _designation,
@@ -948,7 +1046,10 @@ class _TeacherFormDialogState extends State<_TeacherFormDialog> {
               ],
               if (_saveError != null) ...[
                 const SizedBox(height: 12),
-                Text(_saveError!, style: const TextStyle(color: AppTheme.error)),
+                Text(
+                  _saveError!,
+                  style: const TextStyle(color: AppTheme.error),
+                ),
               ],
             ],
           ),
@@ -960,7 +1061,12 @@ class _TeacherFormDialogState extends State<_TeacherFormDialog> {
           child: const Text('Cancel'),
         ),
         ElevatedButton(
-          onPressed: _saving ? null : _save,
+          onPressed:
+              _saving ||
+                  widget.departments.isEmpty ||
+                  !AuthService.canWrite(_user.role, AppModule.faculty)
+              ? null
+              : _save,
           child: _saving
               ? const SizedBox(
                   width: 18,

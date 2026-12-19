@@ -124,8 +124,7 @@ class LogbookService {
     if (!LogbookActivity.all.contains(activityType)) {
       throw StateError('Unknown activity type: $activityType.');
     }
-    if ((topicCovered ?? '').trim().isEmpty &&
-        (remarks ?? '').trim().isEmpty) {
+    if ((topicCovered ?? '').trim().isEmpty && (remarks ?? '').trim().isEmpty) {
       throw StateError(
         'Enter the topic covered or remarks for this logbook entry.',
       );

@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/providers.dart';
+import '../../services/auth_service.dart';
 import '../../services/database_service.dart';
 import '../../services/exam_service.dart';
 import '../../widgets/app_shell.dart';
@@ -62,13 +63,16 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
 
   User? get _user => ref.watch(currentUserProvider);
 
+  /// Staff create/grade; students attempt; parents only view their
+  /// linked child's exams and results.
   bool get _isStaff {
     final role = _user?.role;
-    return role == AppRole.teacher ||
-        role == AppRole.hod ||
-        role == AppRole.principal ||
-        role == AppRole.administrator;
+    return role != null &&
+        AuthService.isStaff(role) &&
+        AuthService.canWrite(role, AppModule.examinations);
   }
+
+  bool get _isStudent => _user?.role == AppRole.student;
 
   bool get _isStudentOrParent =>
       _user?.role == AppRole.student || _user?.role == AppRole.parent;
@@ -109,9 +113,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
       };
       String? myStudentId;
       if (user.role == AppRole.student) {
-        final mine = students
-            .where((s) => s['user_id'] == user.id)
-            .toList();
+        final mine = students.where((s) => s['user_id'] == user.id).toList();
         myStudentId = mine.isEmpty ? null : mine.first['id'] as String;
       } else if (user.role == AppRole.parent) {
         final parentRows = await _db.fetchAll(
@@ -304,8 +306,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
     for (final r in _myResults) {
       final exam = _examById(r['examination_id'] as String);
       if (exam == null) continue;
-      final semester =
-          _subjectSemesters[exam['subject_id'] as String] ?? 0;
+      final semester = _subjectSemesters[exam['subject_id'] as String] ?? 0;
       final entry = {
         ...r,
         'total_marks': exam['total_marks'],
@@ -316,21 +317,19 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
       bySemester.putIfAbsent(semester, () => []).add(entry);
     }
     return bySemester.entries.map((e) {
-      final sgpa = ExamService.sgpa(e.value);
-      final credits = e.value.fold<int>(
-        0,
-        (sum, r) => sum + ((r['credits'] as num?)?.toInt() ?? 0),
-      );
-      return {
-        'semester': e.key,
-        'sgpa': sgpa,
-        'credits': credits,
-        'results': e.value,
-      };
-    }).toList()
-      ..sort(
-        (a, b) => (a['semester'] as int).compareTo(b['semester'] as int),
-      );
+        final sgpa = ExamService.sgpa(e.value);
+        final credits = e.value.fold<int>(
+          0,
+          (sum, r) => sum + ((r['credits'] as num?)?.toInt() ?? 0),
+        );
+        return {
+          'semester': e.key,
+          'sgpa': sgpa,
+          'credits': credits,
+          'results': e.value,
+        };
+      }).toList()
+      ..sort((a, b) => (a['semester'] as int).compareTo(b['semester'] as int));
   }
 
   @override
@@ -461,10 +460,8 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                             .length;
                         final mySubmissions = _isStudentOrParent && isOnline
                             ? (_submissionsByExam[e['id'] as String] ?? [])
-                                .where(
-                                  (s) => s['student_id'] == _myStudentId,
-                                )
-                                .toList()
+                                  .where((s) => s['student_id'] == _myStudentId)
+                                  .toList()
                             : <Map<String, dynamic>>[];
                         return AppTheme.card(
                           child: InkWell(
@@ -477,9 +474,9 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                                     Expanded(
                                       child: Text(
                                         e['title'] as String? ?? '',
-                                        style: Theme.of(
-                                          context,
-                                        ).textTheme.titleMedium,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleMedium,
                                       ),
                                     ),
                                     AppTheme.statusChip(
@@ -546,7 +543,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
 
   Future<void> _showCreateExamDialog() async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_isStaff) {
+      _snack('Only staff can create examinations.', isError: true);
+      return;
+    }
     final titleController = TextEditingController();
     final hallController = TextEditingController();
     final totalController = TextEditingController(text: '30');
@@ -554,15 +554,20 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
     final durationController = TextEditingController(text: '60');
     final formKey = GlobalKey<FormState>();
     String examType = 'internal';
-    String? subjectId = _subjects.isEmpty ? null : _subjects.first['id'] as String;
-    String? divisionId = _divisions.isEmpty ? null : _divisions.first['id'] as String;
+    String? subjectId = _subjects.isEmpty
+        ? null
+        : _subjects.first['id'] as String;
+    String? divisionId = _divisions.isEmpty
+        ? null
+        : _divisions.first['id'] as String;
     String? academicYearId = _academicYears.isEmpty
         ? null
         : (_academicYears
-                .where((y) => y['is_current'] == true)
-                .toList()
-                .firstOrNull ??
-            _academicYears.first)['id'] as String;
+                      .where((y) => y['is_current'] == true)
+                      .toList()
+                      .firstOrNull ??
+                  _academicYears.first)['id']
+              as String;
     DateTime scheduledAt = DateTime.now().add(const Duration(days: 3));
     String? paperName;
     String? paperPath;
@@ -591,42 +596,70 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                     initialValue: examType,
                     decoration: const InputDecoration(labelText: 'Type'),
                     items: const [
-                      DropdownMenuItem(value: 'unit_test', child: Text('Unit Test')),
-                      DropdownMenuItem(value: 'internal', child: Text('Internal')),
-                      DropdownMenuItem(value: 'semester', child: Text('Semester')),
+                      DropdownMenuItem(
+                        value: 'unit_test',
+                        child: Text('Unit Test'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'internal',
+                        child: Text('Internal'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'semester',
+                        child: Text('Semester'),
+                      ),
                       DropdownMenuItem(value: 'online', child: Text('Online')),
                     ],
                     onChanged: (v) =>
                         setDialogState(() => examType = v ?? 'internal'),
                   ),
                   const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: subjectId,
-                    decoration: const InputDecoration(labelText: 'Subject'),
-                    items: [
-                      for (final s in _subjects)
-                        DropdownMenuItem(
-                          value: s['id'] as String,
-                          child: Text(s['name'] as String),
-                        ),
-                    ],
-                    onChanged: (v) => setDialogState(() => subjectId = v),
-                  ),
-                  const SizedBox(height: 12),
-                  DropdownButtonFormField<String>(
-                    initialValue: divisionId,
-                    decoration: const InputDecoration(labelText: 'Division'),
-                    items: [
-                      for (final d in _divisions)
-                        DropdownMenuItem(
-                          value: d['id'] as String,
-                          child: Text(
-                            _divisionLabels[d['id'] as String] ?? '',
+                  if (_subjects.isEmpty)
+                    const Text(
+                      'No subjects exist yet — add a subject before creating an examination.',
+                      style: TextStyle(color: AppTheme.warning),
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: subjectId,
+                      decoration: const InputDecoration(labelText: 'Subject'),
+                      items: [
+                        for (final s in _subjects)
+                          DropdownMenuItem(
+                            value: s['id'] as String,
+                            child: Text(s['name'] as String),
                           ),
-                        ),
-                    ],
-                    onChanged: (v) => setDialogState(() => divisionId = v),
-                  ),
+                      ],
+                      onChanged: (v) => setDialogState(() => subjectId = v),
+                    ),
+                  const SizedBox(height: 12),
+                  if (_divisions.isEmpty)
+                    const Text(
+                      'No divisions exist yet — add a division before creating an examination.',
+                      style: TextStyle(color: AppTheme.warning),
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: divisionId,
+                      decoration: const InputDecoration(labelText: 'Division'),
+                      items: [
+                        for (final d in _divisions)
+                          DropdownMenuItem(
+                            value: d['id'] as String,
+                            child: Text(
+                              _divisionLabels[d['id'] as String] ?? '',
+                            ),
+                          ),
+                      ],
+                      onChanged: (v) => setDialogState(() => divisionId = v),
+                    ),
+                  if (_academicYears.isEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Text(
+                      'No academic year exists yet — add one before creating an examination.',
+                      style: TextStyle(color: AppTheme.warning),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   TextFormField(
                     controller: totalController,
@@ -648,6 +681,15 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                       labelText: 'Passing marks',
                     ),
                     keyboardType: TextInputType.number,
+                    validator: (v) {
+                      if (v == null || v.trim().isEmpty) return null;
+                      final n = double.tryParse(v);
+                      final total = int.tryParse(totalController.text);
+                      if (n == null || n < 0 || (total != null && n > total)) {
+                        return 'Passing marks must be between 0 and the total marks.';
+                      }
+                      return null;
+                    },
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
@@ -656,6 +698,13 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                       labelText: 'Duration (minutes)',
                     ),
                     keyboardType: TextInputType.number,
+                    validator: (v) {
+                      if (v == null || v.trim().isEmpty) return null;
+                      final n = int.tryParse(v);
+                      return n == null || n <= 0
+                          ? 'Duration must be greater than 0 minutes.'
+                          : null;
+                    },
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
@@ -703,9 +752,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.attach_file_outlined),
-                    title: Text(
-                      paperName ?? 'Question paper (optional)',
-                    ),
+                    title: Text(paperName ?? 'Question paper (optional)'),
                     trailing: TextButton(
                       onPressed: () async {
                         final result = await FilePicker.platform.pickFiles(
@@ -738,8 +785,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                       if (subjectId == null ||
                           divisionId == null ||
                           academicYearId == null) {
-                        _snack('Choose a subject, division and academic year.',
-                            isError: true);
+                        _snack(
+                          'Choose a subject, division and academic year.',
+                          isError: true,
+                        );
                         return;
                       }
                       setDialogState(() => saving = true);
@@ -752,9 +801,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                           divisionId: divisionId!,
                           academicYearId: academicYearId,
                           totalMarks: int.parse(totalController.text),
-                          passingMarks: double.tryParse(
-                            passingController.text,
-                          ),
+                          passingMarks: double.tryParse(passingController.text),
                           durationMinutes: int.tryParse(
                             durationController.text,
                           ),
@@ -768,8 +815,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                         if (context.mounted) Navigator.of(context).pop(true);
                       } on Exception catch (e) {
                         setDialogState(() => saving = false);
-                        _snack('Could not save the examination: $e',
-                            isError: true);
+                        _snack(
+                          'Could not save the examination: $e',
+                          isError: true,
+                        );
                       }
                     },
               child: saving
@@ -808,13 +857,13 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
     final resultByStudent = {
       for (final r in results) r['student_id'] as String: r,
     };
-    final allPublished = results.isNotEmpty &&
-        results.every((r) => r['published'] == true);
+    final allPublished =
+        results.isNotEmpty && results.every((r) => r['published'] == true);
     final mySubmission = _isStudentOrParent
         ? submissions
-            .where((s) => s['student_id'] == _myStudentId)
-            .toList()
-            .firstOrNull
+              .where((s) => s['student_id'] == _myStudentId)
+              .toList()
+              .firstOrNull
         : null;
     List<Map<String, dynamic>> activity = [];
     if (_isStaff) {
@@ -856,24 +905,26 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
               const SizedBox(height: 16),
               if (_isStudentOrParent && isOnline) ...[
                 if (mySubmission == null) ...[
-                  const Text(
-                    'You have not attempted this online exam yet.',
+                  Text(
+                    _isStudent
+                        ? 'You have not attempted this online exam yet.'
+                        : 'Your child has not attempted this online exam yet.',
                   ),
-                  const SizedBox(height: 8),
-                  ElevatedButton(
-                    onPressed: () {
-                      Navigator.of(context).pop();
-                      _startOnlineExam(exam);
-                    },
-                    child: const Text('Start exam'),
-                  ),
+                  if (_isStudent) ...[
+                    const SizedBox(height: 8),
+                    ElevatedButton(
+                      onPressed: () {
+                        Navigator.of(context).pop();
+                        _startOnlineExam(exam);
+                      },
+                      child: const Text('Start exam'),
+                    ),
+                  ],
                 ] else ...[
                   Text(
                     'Submitted at ${DateFormat('d MMM yyyy, h:mm a').format(DateTime.parse(mySubmission['submitted_at'] as String))}',
                   ),
-                  Text(
-                    'Objective marks: ${mySubmission['auto_marks'] ?? 0}',
-                  ),
+                  Text('Objective marks: ${mySubmission['auto_marks'] ?? 0}'),
                   if (mySubmission['descriptive_marks'] != null)
                     Text(
                       'Descriptive marks: ${mySubmission['descriptive_marks']}',
@@ -887,6 +938,11 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
                 const SizedBox(height: 8),
+                if (divisionStudents.isEmpty)
+                  const Text(
+                    'No students are enrolled in this division yet.',
+                    style: TextStyle(color: AppTheme.textSecondary),
+                  ),
                 for (final s in divisionStudents)
                   Builder(
                     builder: (context) {
@@ -935,8 +991,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                         ),
                         trailing: canManage
                             ? TextButton(
-                                onPressed: () =>
-                                    _showEvaluateDialog(exam, sub),
+                                onPressed: () => _showEvaluateDialog(exam, sub),
                                 child: const Text('Evaluate'),
                               )
                             : null,
@@ -958,9 +1013,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                       ),
                       subtitle: Text(
                         entry['created_at'] as String? ?? '',
-                        style: const TextStyle(
-                          color: AppTheme.textSecondary,
-                        ),
+                        style: const TextStyle(color: AppTheme.textSecondary),
                       ),
                     ),
                 ],
@@ -972,6 +1025,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
           if (_isStaff && canManage && results.isNotEmpty)
             TextButton(
               onPressed: () async {
+                if (!_isStaff || !canManage) return;
                 Navigator.of(context).pop();
                 try {
                   await _service.setResultsPublished(
@@ -989,7 +1043,9 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                   _snack('Could not update results: $e', isError: true);
                 }
               },
-              child: Text(allPublished ? 'Unpublish results' : 'Publish results'),
+              child: Text(
+                allPublished ? 'Unpublish results' : 'Publish results',
+              ),
             ),
           if (_isStudentOrParent && _myStudentId != null)
             TextButton(
@@ -1002,6 +1058,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
           if (_isStaff && canManage)
             TextButton(
               onPressed: () async {
+                if (!_isStaff || !canManage) return;
                 final confirmed = await _confirm(
                   'Delete examination?',
                   'This deletes the examination, its questions, submissions and results. This cannot be undone.',
@@ -1040,12 +1097,13 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
         .toList()
         .firstOrNull;
     if (student == null) return;
-    final courseName =
-        _courseNames[student['course_id'] as String] ?? '';
-    final yearLabel = _academicYears
-        .where((y) => y['id'] == exam['academic_year_id'])
-        .toList()
-        .firstOrNull?['label'] as String? ??
+    final courseName = _courseNames[student['course_id'] as String] ?? '';
+    final yearLabel =
+        _academicYears
+                .where((y) => y['id'] == exam['academic_year_id'])
+                .toList()
+                .firstOrNull?['label']
+            as String? ??
         '';
     final rows = _myResults
         .where((r) => r['examination_id'] == exam['id'])
@@ -1059,9 +1117,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
         )
         .toList();
     final semesters = _sgpaBySemester();
-    final sgpa = semesters.isEmpty
-        ? null
-        : semesters.first['sgpa'] as double?;
+    final sgpa = semesters.isEmpty ? null : semesters.first['sgpa'] as double?;
     final bytes = await _service.buildMarkSheetPdf(
       studentName: _studentNames[studentId] ?? '',
       rollNumber: _rollNumbers[studentId] ?? '',
@@ -1084,7 +1140,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
     Map<String, dynamic>? existingResult,
   ) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_isStaff) {
+      _snack('Only staff can enter marks.', isError: true);
+      return;
+    }
     final marksController = TextEditingController(
       text: existingResult?['marks_obtained']?.toString() ?? '',
     );
@@ -1097,9 +1156,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
     final saved = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(
-          'Marks — ${_studentNames[student['id'] as String] ?? ''}',
-        ),
+        title: Text('Marks — ${_studentNames[student['id'] as String] ?? ''}'),
         content: Form(
           key: formKey,
           child: Column(
@@ -1172,7 +1229,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
   Future<void> _startOnlineExam(Map<String, dynamic> exam) async {
     final user = _user;
     final studentId = _myStudentId;
-    if (user == null || studentId == null) return;
+    if (user == null || !_isStudent || studentId == null) {
+      _snack('Only students can attempt online exams.', isError: true);
+      return;
+    }
     List<Map<String, dynamic>> questions;
     try {
       questions = await _service.questionsForExam(exam['id'] as String);
@@ -1215,7 +1275,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
     Map<String, dynamic> submission,
   ) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_isStaff) {
+      _snack('Only staff can evaluate submissions.', isError: true);
+      return;
+    }
     List<Map<String, dynamic>> questions;
     try {
       questions = await _service.questionsForExam(exam['id'] as String);
@@ -1233,8 +1296,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
     final answers =
         (submission['answers'] as Map?)?.cast<String, dynamic>() ?? {};
     final controllers = <String, TextEditingController>{
-      for (final q in descriptive)
-        q['id'] as String: TextEditingController(),
+      for (final q in descriptive) q['id'] as String: TextEditingController(),
     };
     if (!mounted) return;
     final evaluated = await showDialog<bool>(
@@ -1248,9 +1310,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
-                'Objective marks: ${submission['auto_marks'] ?? 0}',
-              ),
+              Text('Objective marks: ${submission['auto_marks'] ?? 0}'),
               const SizedBox(height: 12),
               if (descriptive.isEmpty)
                 const Text('This submission has no descriptive answers.'),
@@ -1268,8 +1328,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                 TextField(
                   controller: controllers[q['id'] as String],
                   decoration: InputDecoration(
-                    labelText:
-                        'Marks (out of ${q['marks']})',
+                    labelText: 'Marks (out of ${q['marks']})',
                   ),
                   keyboardType: TextInputType.number,
                 ),
@@ -1400,9 +1459,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                         if (cgpa != null)
                           Text(
                             'CGPA (so far): ${cgpa.toStringAsFixed(2)}',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w700,
-                            ),
+                            style: const TextStyle(fontWeight: FontWeight.w700),
                           ),
                         const SizedBox(height: 4),
                         const Text(
@@ -1416,9 +1473,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                   for (final r in _myResults)
                     Builder(
                       builder: (context) {
-                        final exam = _examById(
-                          r['examination_id'] as String,
-                        );
+                        final exam = _examById(r['examination_id'] as String);
                         if (exam == null) return const SizedBox.shrink();
                         return Padding(
                           padding: const EdgeInsets.only(bottom: 12),
@@ -1428,9 +1483,9 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                               children: [
                                 Text(
                                   exam['title'] as String? ?? '',
-                                  style: Theme.of(
-                                    context,
-                                  ).textTheme.titleMedium,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleMedium,
                                 ),
                                 Text(
                                   _subjectNames[exam['subject_id'] as String] ??
@@ -1511,16 +1566,12 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                         ),
                         Text(
                           '${_subjectNames[e['subject_id'] as String] ?? ''} • ${_examTypeLabel(e['exam_type'] as String? ?? '')}',
-                          style: const TextStyle(
-                            color: AppTheme.textSecondary,
-                          ),
+                          style: const TextStyle(color: AppTheme.textSecondary),
                         ),
                         const SizedBox(height: 8),
                         Text(
                           '${results.length} of $divisionStudents results entered • $published published',
-                          style: const TextStyle(
-                            color: AppTheme.textSecondary,
-                          ),
+                          style: const TextStyle(color: AppTheme.textSecondary),
                         ),
                       ],
                     ),
@@ -1575,9 +1626,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
                               ),
                             ),
                             const SizedBox(height: 4),
-                            Text(
-                              'Flag note: ${s['flag_note'] ?? 'No note'}',
-                            ),
+                            Text('Flag note: ${s['flag_note'] ?? 'No note'}'),
                             const SizedBox(height: 8),
                             Row(
                               children: [
@@ -1609,7 +1658,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
   /// A flag is only a request to look — never a finding of wrongdoing.
   Future<void> _showFlagDialog(Map<String, dynamic> submission) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_isStaff) {
+      _snack('Only staff can flag submissions for review.', isError: true);
+      return;
+    }
     final noteController = TextEditingController();
     final formKey = GlobalKey<FormState>();
     final flagged = await showDialog<bool>(
@@ -1671,7 +1723,10 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
 
   Future<void> _showReviewDialog(Map<String, dynamic> submission) async {
     final user = _user;
-    if (user == null) return;
+    if (user == null || !_isStaff) {
+      _snack('Only staff can review flagged submissions.', isError: true);
+      return;
+    }
     String decision = 'cleared';
     final noteController = TextEditingController();
     final reviewed = await showDialog<bool>(
@@ -1714,9 +1769,7 @@ class _ExamsPageState extends ConsumerState<ExamsPage> {
               const SizedBox(height: 12),
               TextField(
                 controller: noteController,
-                decoration: const InputDecoration(
-                  labelText: 'Review note',
-                ),
+                decoration: const InputDecoration(labelText: 'Review note'),
                 maxLines: 3,
               ),
             ],
@@ -1777,6 +1830,13 @@ class _QuestionBankTab extends StatefulWidget {
 class _QuestionBankTabState extends State<_QuestionBankTab> {
   final _service = ExamService.instance;
 
+  bool get _canWrite {
+    final role = widget.user?.role;
+    return role != null &&
+        AuthService.isStaff(role) &&
+        AuthService.canWrite(role, AppModule.examinations);
+  }
+
   String? _subjectId;
   String? _bankId;
   List<Map<String, dynamic>> _banks = [];
@@ -1802,15 +1862,13 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
         return;
       }
       final banks = await _service.questionBanksFor(_subjectId!);
-      final bankId = _bankId ??
-          (banks.isEmpty ? null : banks.first['id'] as String);
+      final bankId =
+          _bankId ?? (banks.isEmpty ? null : banks.first['id'] as String);
       final questions = bankId == null
           ? <Map<String, dynamic>>[]
           : await _service.questionsForBank(bankId);
       final exams = await _service.examinationsFor(user);
-      final online = exams
-          .where((e) => e['exam_type'] == 'online')
-          .toList();
+      final online = exams.where((e) => e['exam_type'] == 'online').toList();
       if (!mounted) return;
       setState(() {
         _banks = banks;
@@ -1828,7 +1886,17 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
 
   Future<void> _showAddBankDialog() async {
     final user = widget.user;
-    if (user == null || _subjectId == null) return;
+    if (user == null || !_canWrite) {
+      widget.snack('Only staff can create question banks.', isError: true);
+      return;
+    }
+    if (_subjectId == null) {
+      widget.snack(
+        'Add a subject before creating a question bank.',
+        isError: true,
+      );
+      return;
+    }
     final titleController = TextEditingController();
     final formKey = GlobalKey<FormState>();
     final created = await showDialog<bool>(
@@ -1840,9 +1908,8 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
           child: TextFormField(
             controller: titleController,
             decoration: const InputDecoration(labelText: 'Title *'),
-            validator: (v) => (v == null || v.trim().isEmpty)
-                ? 'Title is required.'
-                : null,
+            validator: (v) =>
+                (v == null || v.trim().isEmpty) ? 'Title is required.' : null,
           ),
         ),
         actions: [
@@ -1877,14 +1944,18 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
 
   Future<void> _showAddQuestionDialog() async {
     final user = widget.user;
-    if (user == null || _bankId == null) return;
+    if (user == null || !_canWrite) {
+      widget.snack('Only staff can add questions.', isError: true);
+      return;
+    }
+    if (_bankId == null) {
+      widget.snack('Create a question bank first.', isError: true);
+      return;
+    }
     final textController = TextEditingController();
     final marksController = TextEditingController(text: '1');
     final correctController = TextEditingController();
-    final optionControllers = List.generate(
-      4,
-      (_) => TextEditingController(),
-    );
+    final optionControllers = List.generate(4, (_) => TextEditingController());
     final formKey = GlobalKey<FormState>();
     String type = 'mcq';
 
@@ -1931,8 +2002,7 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
                         child: Text('Long answer'),
                       ),
                     ],
-                    onChanged: (v) =>
-                        setDialogState(() => type = v ?? 'mcq'),
+                    onChanged: (v) => setDialogState(() => type = v ?? 'mcq'),
                   ),
                   const SizedBox(height: 12),
                   TextFormField(
@@ -1976,10 +2046,7 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
                           labelText: 'Correct answer *',
                         ),
                         items: const [
-                          DropdownMenuItem(
-                            value: 'True',
-                            child: Text('True'),
-                          ),
+                          DropdownMenuItem(value: 'True', child: Text('True')),
                           DropdownMenuItem(
                             value: 'False',
                             child: Text('False'),
@@ -2000,6 +2067,28 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
             ElevatedButton(
               onPressed: () async {
                 if (!formKey.currentState!.validate()) return;
+                if (type == 'mcq') {
+                  final options = optionControllers
+                      .map((c) => c.text.trim())
+                      .where((t) => t.isNotEmpty)
+                      .toList();
+                  if (options.length < 2) {
+                    widget.snack('Add at least two options.', isError: true);
+                    return;
+                  }
+                  if (!options.contains(correctController.text.trim())) {
+                    widget.snack(
+                      'The correct answer must match one of the options exactly.',
+                      isError: true,
+                    );
+                    return;
+                  }
+                }
+                if (type == 'true_false' &&
+                    correctController.text.trim().isEmpty) {
+                  widget.snack('Choose the correct answer.', isError: true);
+                  return;
+                }
                 try {
                   await _service.addQuestion(
                     createdBy: user,
@@ -2021,8 +2110,7 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
                   );
                   if (context.mounted) Navigator.of(context).pop(true);
                 } on Exception catch (e) {
-                  widget.snack('Could not add the question: $e',
-                      isError: true);
+                  widget.snack('Could not add the question: $e', isError: true);
                 }
               },
               child: const Text('Add question'),
@@ -2039,7 +2127,10 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
 
   Future<void> _importBank(String examId) async {
     final user = widget.user;
-    if (user == null || _bankId == null) return;
+    if (user == null || !_canWrite || _bankId == null) {
+      widget.snack('Only staff can import question banks.', isError: true);
+      return;
+    }
     try {
       final count = await _service.importBankIntoExam(
         importedBy: user,
@@ -2063,61 +2154,77 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          DropdownButtonFormField<String>(
-            initialValue: _subjectId,
-            decoration: const InputDecoration(labelText: 'Subject'),
-            items: [
-              for (final s in widget.subjects)
-                DropdownMenuItem(
-                  value: s['id'] as String,
-                  child: Text(s['name'] as String),
-                ),
-            ],
-            onChanged: (v) {
-              setState(() {
-                _subjectId = v;
-                _bankId = null;
-              });
-              _load();
-            },
-          ),
+          if (widget.subjects.isEmpty)
+            const Text(
+              'No subjects exist yet — add a subject before using question banks.',
+              style: TextStyle(color: AppTheme.warning),
+            )
+          else
+            DropdownButtonFormField<String>(
+              initialValue: _subjectId,
+              decoration: const InputDecoration(labelText: 'Subject'),
+              items: [
+                for (final s in widget.subjects)
+                  DropdownMenuItem(
+                    value: s['id'] as String,
+                    child: Text(s['name'] as String),
+                  ),
+              ],
+              onChanged: (v) {
+                setState(() {
+                  _subjectId = v;
+                  _bankId = null;
+                });
+                _load();
+              },
+            ),
           const SizedBox(height: 12),
           Row(
             children: [
               Expanded(
-                child: DropdownButtonFormField<String>(
-                  initialValue: _bankId,
-                  decoration: const InputDecoration(labelText: 'Question bank'),
-                  items: [
-                    for (final b in _banks)
-                      DropdownMenuItem(
-                        value: b['id'] as String,
-                        child: Text(b['title'] as String),
+                child: _banks.isEmpty
+                    ? const Text(
+                        'No question banks for this subject yet.',
+                        style: TextStyle(color: AppTheme.textSecondary),
+                      )
+                    : DropdownButtonFormField<String>(
+                        initialValue: _bankId,
+                        decoration: const InputDecoration(
+                          labelText: 'Question bank',
+                        ),
+                        items: [
+                          for (final b in _banks)
+                            DropdownMenuItem(
+                              value: b['id'] as String,
+                              child: Text(b['title'] as String),
+                            ),
+                        ],
+                        onChanged: (v) {
+                          setState(() => _bankId = v);
+                          _load();
+                        },
                       ),
-                  ],
-                  onChanged: (v) {
-                    setState(() => _bankId = v);
-                    _load();
-                  },
+              ),
+              if (_canWrite) ...[
+                const SizedBox(width: 8),
+                ElevatedButton(
+                  onPressed: _showAddBankDialog,
+                  child: const Text('New bank'),
                 ),
-              ),
-              const SizedBox(width: 8),
-              ElevatedButton(
-                onPressed: _showAddBankDialog,
-                child: const Text('New bank'),
-              ),
+              ],
             ],
           ),
           const SizedBox(height: 12),
           if (_bankId != null) ...[
             Row(
               children: [
-                ElevatedButton(
-                  onPressed: _showAddQuestionDialog,
-                  child: const Text('Add question'),
-                ),
+                if (_canWrite)
+                  ElevatedButton(
+                    onPressed: _showAddQuestionDialog,
+                    child: const Text('Add question'),
+                  ),
                 const SizedBox(width: 8),
-                if (_onlineExams.isNotEmpty)
+                if (_canWrite && _onlineExams.isNotEmpty)
                   OutlinedButton(
                     onPressed: () async {
                       final examId = await showDialog<String>(
@@ -2127,9 +2234,9 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
                           children: [
                             for (final e in _onlineExams)
                               SimpleDialogOption(
-                                onPressed: () => Navigator.of(context).pop(
-                                  e['id'] as String,
-                                ),
+                                onPressed: () =>
+                                    Navigator.of(context)
+                                        .pop(e['id'] as String),
                                 child: Text(e['title'] as String),
                               ),
                           ],
@@ -2167,53 +2274,57 @@ class _QuestionBankTabState extends State<_QuestionBankTab> {
                                 Expanded(
                                   child: Text(
                                     q['question_text'] as String,
-                                    style: Theme.of(
-                                      context,
-                                    ).textTheme.titleMedium,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleMedium,
                                   ),
                                 ),
-                                IconButton(
-                                  icon: const Icon(
-                                    Icons.delete_outline,
-                                    color: AppTheme.error,
-                                  ),
-                                  tooltip: 'Delete question',
-                                  onPressed: () async {
-                                    final confirmed = await showDialog<bool>(
-                                      context: context,
-                                      builder: (context) => AlertDialog(
-                                        title: const Text('Delete question?'),
-                                        content: const Text(
-                                          'This question will be removed from the bank.',
+                                if (_canWrite)
+                                  IconButton(
+                                    icon: const Icon(
+                                      Icons.delete_outline,
+                                      color: AppTheme.error,
+                                    ),
+                                    tooltip: 'Delete question',
+                                    onPressed: () async {
+                                      if (!_canWrite) return;
+                                      final confirmed = await showDialog<bool>(
+                                        context: context,
+                                        builder: (context) => AlertDialog(
+                                          title: const Text('Delete question?'),
+                                          content: const Text(
+                                            'This question will be removed from the bank.',
+                                          ),
+                                          actions: [
+                                            TextButton(
+                                              onPressed: () =>
+                                                  Navigator.of(context)
+                                                      .pop(false),
+                                              child: const Text('Cancel'),
+                                            ),
+                                            ElevatedButton(
+                                              onPressed: () =>
+                                                  Navigator.of(context)
+                                                      .pop(true),
+                                              child: const Text('Delete'),
+                                            ),
+                                          ],
                                         ),
-                                        actions: [
-                                          TextButton(
-                                            onPressed: () =>
-                                                Navigator.of(context).pop(false),
-                                            child: const Text('Cancel'),
-                                          ),
-                                          ElevatedButton(
-                                            onPressed: () =>
-                                                Navigator.of(context).pop(true),
-                                            child: const Text('Delete'),
-                                          ),
-                                        ],
-                                      ),
-                                    );
-                                    if (confirmed != true) return;
-                                    final user = widget.user;
-                                    if (user == null) return;
-                                    try {
-                                      await _service.deleteQuestion(q, user);
-                                      await _load();
-                                    } on Exception catch (e) {
-                                      widget.snack(
-                                        'Could not delete: $e',
-                                        isError: true,
                                       );
-                                    }
-                                  },
-                                ),
+                                      if (confirmed != true) return;
+                                      final user = widget.user;
+                                      if (user == null) return;
+                                      try {
+                                        await _service.deleteQuestion(q, user);
+                                        await _load();
+                                      } on Exception catch (e) {
+                                        widget.snack(
+                                          'Could not delete: $e',
+                                          isError: true,
+                                        );
+                                      }
+                                    },
+                                  ),
                               ],
                             ),
                             Text(
@@ -2276,8 +2387,7 @@ class _OnlineExamAttemptState extends State<_OnlineExamAttempt> {
   void initState() {
     super.initState();
     final seed = widget.exam['id'].hashCode ^ widget.studentId.hashCode;
-    _questions = List.of(widget.questions)
-      ..shuffle(Random(seed));
+    _questions = List.of(widget.questions)..shuffle(Random(seed));
     _totalSeconds =
         ((widget.exam['duration_minutes'] as num?)?.toInt() ?? 20) * 60;
     _remainingSeconds = _totalSeconds;
@@ -2385,9 +2495,7 @@ class _OnlineExamAttemptState extends State<_OnlineExamAttempt> {
         child: Column(
           children: [
             LinearProgressIndicator(
-              value: _totalSeconds == 0
-                  ? 0
-                  : _remainingSeconds / _totalSeconds,
+              value: _totalSeconds == 0 ? 0 : _remainingSeconds / _totalSeconds,
               backgroundColor: AppTheme.border,
               color: lowTime ? AppTheme.error : AppTheme.success,
             ),
@@ -2405,8 +2513,7 @@ class _OnlineExamAttemptState extends State<_OnlineExamAttempt> {
                   final q = _questions[index];
                   final id = q['id'] as String;
                   final type = q['question_type'] as String?;
-                  final options =
-                      (q['options'] as List?)?.cast<String>() ?? [];
+                  final options = (q['options'] as List?)?.cast<String>() ?? [];
                   return AppTheme.card(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2417,16 +2524,13 @@ class _OnlineExamAttemptState extends State<_OnlineExamAttempt> {
                         ),
                         Text(
                           '${q['marks']} mark(s)',
-                          style: const TextStyle(
-                            color: AppTheme.textSecondary,
-                          ),
+                          style: const TextStyle(color: AppTheme.textSecondary),
                         ),
                         const SizedBox(height: 8),
                         if (type == 'mcq' || type == 'true_false')
                           RadioGroup<String>(
                             groupValue: _answers[id] as String?,
-                            onChanged: (v) =>
-                                setState(() => _answers[id] = v),
+                            onChanged: (v) => setState(() => _answers[id] = v),
                             child: Column(
                               children: [
                                 for (final option in options)

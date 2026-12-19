@@ -96,9 +96,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
       Map<String, dynamic>? myStudent;
       if (user != null) {
         final teachers = results[7];
-        myTeacher = teachers
-            .where((t) => t['user_id'] == user.id)
-            .firstOrNull;
+        myTeacher = teachers.where((t) => t['user_id'] == user.id).firstOrNull;
         if (user.role == AppRole.student) {
           myStudent = results[6]
               .where((s) => s['user_id'] == user.id)
@@ -124,13 +122,11 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
         _users = results[8];
         _myTeacher = myTeacher;
         _myStudent = myStudent;
-        if (_user?.role == AppRole.student ||
-            _user?.role == AppRole.parent) {
+        if (_user?.role == AppRole.student || _user?.role == AppRole.parent) {
           _view = 'mine';
         }
         // Default scoping for department-scoped roles.
-        if (_user?.role == AppRole.hod ||
-            _user?.role == AppRole.teacher) {
+        if (_user?.role == AppRole.hod || _user?.role == AppRole.teacher) {
           _deptId = _user?.departmentId;
         }
         _loading = false;
@@ -158,6 +154,10 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
   }
 
   void _setView(String view) {
+    // Students/parents only ever get their own view + corrections;
+    // staff views (mark/overview/history) are never reachable for them.
+    if (!_isStaff && view != 'mine' && view != 'corrections') return;
+    if (_isStaff && view == 'mine') return;
     setState(() => _view = view);
     _refreshViewData();
   }
@@ -201,21 +201,42 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
 
   bool get _isStaff {
     final role = _user?.role;
-    return role == AppRole.principal ||
-        role == AppRole.administrator ||
-        role == AppRole.hod ||
-        role == AppRole.teacher;
+    return role != null && AuthService.isStaff(role);
+  }
+
+  /// May mark/submit attendance (principal, administrator, HOD, teacher).
+  bool get _canMark {
+    final role = _user?.role;
+    return role != null && AuthService.canWrite(role, AppModule.attendance);
+  }
+
+  /// May approve/reject correction requests. Teachers mark attendance
+  /// but do not review corrections; HOD and above do.
+  bool get _canReviewCorrections {
+    final role = _user?.role;
+    return role != null && (AuthService.canManage(role) || role == AppRole.hod);
+  }
+
+  Widget _dropdownHint(String message) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Text(
+        message,
+        style: const TextStyle(color: AppTheme.textSecondary),
+      ),
+    );
   }
 
   /// Lectures the current user may mark attendance for.
   List<Map<String, dynamic>> get _scopedLectures {
     var rows = _lectures.where((l) => l['status'] != 'cancelled').toList();
     final role = _user?.role;
-    if (role == AppRole.teacher && _myTeacher != null) {
-      rows = rows
-          .where((l) => l['teacher_id'] == _myTeacher!['id'])
-          .toList();
-    } else if (role == AppRole.hod && _user?.departmentId != null) {
+    if (role == AppRole.teacher) {
+      // No linked teacher record -> no lectures to mark, never all.
+      if (_myTeacher == null) return [];
+      rows = rows.where((l) => l['teacher_id'] == _myTeacher!['id']).toList();
+    } else if (role == AppRole.hod) {
+      if (_user?.departmentId == null) return [];
       final deptCourseIds = _courses
           .where((c) => c['department_id'] == _user!.departmentId)
           .map((c) => c['id'] as String)
@@ -261,9 +282,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
     if (_divisionId == null) return;
     try {
       final pct = await _service.percentagesForDivision(_divisionId!);
-      final low = await _service.lowAttendanceStudents(
-        divisionId: _divisionId,
-      );
+      final low = await _service.lowAttendanceStudents(divisionId: _divisionId);
       if (!mounted) return;
       setState(() {
         _divisionPct = pct;
@@ -278,7 +297,15 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
     try {
       var sessions = await _service.allSessions();
       final role = _user?.role;
-      if (role == AppRole.teacher && _myTeacher != null) {
+      if (role == AppRole.teacher && _myTeacher == null) {
+        sessions = [];
+      } else if (role == AppRole.hod && _user?.departmentId == null) {
+        sessions = [];
+      } else if ((role == AppRole.student || role == AppRole.parent) &&
+          _myStudent == null) {
+        // No linked student -> nothing, never every session.
+        sessions = [];
+      } else if (role == AppRole.teacher && _myTeacher != null) {
         final myLectureIds = _lectures
             .where((l) => l['teacher_id'] == _myTeacher!['id'])
             .map((l) => l['id'] as String)
@@ -335,7 +362,9 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
       final role = _user?.role;
       final rows = await _service.corrections(
         requestedBy:
-            (role == AppRole.student || role == AppRole.parent)
+            (role == AppRole.student ||
+                role == AppRole.parent ||
+                role == AppRole.teacher)
             ? _user?.id
             : null,
       );
@@ -359,8 +388,8 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
           .where((s) => s['course_id'] == student['course_id'])
           .toList();
       for (final subject in mySubjects) {
-        subjectPct[subject['id'] as String] =
-            await _service.percentageForStudent(
+        subjectPct[subject['id'] as String] = await _service
+            .percentageForStudent(
               studentId,
               subjectId: subject['id'] as String,
             );
@@ -413,7 +442,25 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
 
   Future<void> _submitAttendance() async {
     final user = _user;
-    if (user == null || _lectureId == null || _divisionId == null) return;
+    if (user == null) return;
+    if (!_canMark) {
+      _showMessage(
+        'You do not have permission to mark attendance.',
+        isError: true,
+      );
+      return;
+    }
+    if (_lectureId == null || _divisionId == null) {
+      _showMessage(
+        'Select a division and lecture before submitting.',
+        isError: true,
+      );
+      return;
+    }
+    if (_marks.isEmpty) {
+      _showMessage('No students to mark for this lecture.', isError: true);
+      return;
+    }
     final present = _marks.values
         .where((s) => s == AttendanceStatus.present)
         .length;
@@ -423,8 +470,8 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
     final ok = await _confirm(
       'Submit attendance',
       'Submit attendance for ${DateFormat('EEE, d MMM yyyy').format(_date)}?\n'
-      '$present present, $absent absent, ${_marks.length - present - absent} '
-      'other. Once submitted, the session is locked.',
+          '$present present, $absent absent, ${_marks.length - present - absent} '
+          'other. Once submitted, the session is locked.',
     );
     if (!ok) return;
     try {
@@ -444,6 +491,13 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
   }
 
   Future<void> _exportCsv() async {
+    if (!_isStaff) {
+      _showMessage(
+        'You do not have permission to export attendance.',
+        isError: true,
+      );
+      return;
+    }
     try {
       final rows = <Map<String, dynamic>>[];
       for (final session in _sessions) {
@@ -488,6 +542,13 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
   Future<void> _requestCorrection(Map<String, dynamic> record) async {
     final user = _user;
     if (user == null) return;
+    if (!_canMark) {
+      _showMessage(
+        'You do not have permission to request a correction.',
+        isError: true,
+      );
+      return;
+    }
     String requested = AttendanceStatus.present;
     final reasonController = TextEditingController();
     final formKey = GlobalKey<FormState>();
@@ -577,6 +638,14 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
   ) async {
     final user = _user;
     if (user == null) return;
+    if (!_canReviewCorrections) {
+      _showMessage(
+        'Only the HOD, Principal or Administrator can review '
+        'correction requests.',
+        isError: true,
+      );
+      return;
+    }
     final ok = await _confirm(
       approve ? 'Approve correction' : 'Reject correction',
       approve
@@ -602,7 +671,15 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
 
   Future<void> _principalCorrect(Map<String, dynamic> record) async {
     final user = _user;
-    if (user == null || user.role != AppRole.principal) return;
+    if (user == null) return;
+    if (user.role != AppRole.principal) {
+      _showMessage(
+        'Only the Principal can directly correct an entry. '
+        'Use a correction request instead.',
+        isError: true,
+      );
+      return;
+    }
     String newStatus = record['status'] as String? ?? 'present';
     final reasonController = TextEditingController();
     final formKey = GlobalKey<FormState>();
@@ -623,9 +700,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
                   initialValue: newStatus,
-                  decoration: const InputDecoration(
-                    labelText: 'New status',
-                  ),
+                  decoration: const InputDecoration(labelText: 'New status'),
                   items: AttendanceStatus.all
                       .map(
                         (s) => DropdownMenuItem(
@@ -715,15 +790,12 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
       );
     }
     if (!AuthService.canAccess(user.role, AppModule.attendance)) {
-      return AppShell(
-        title: 'Attendance',
-        body: _deniedCard(),
-      );
+      return AppShell(title: 'Attendance', body: _deniedCard());
     }
     return AppShell(
       title: 'Attendance',
       actions: [
-        if (_view == 'history')
+        if (_view == 'history' && _isStaff)
           IconButton(
             icon: const Icon(Icons.download_outlined),
             tooltip: 'Export CSV',
@@ -760,9 +832,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
     return Padding(
       padding: AppTheme.pagePadding,
       child: AppTheme.card(
-        child: const Text(
-          'You do not have access to the Attendance module.',
-        ),
+        child: const Text('You do not have access to the Attendance module.'),
       ),
     );
   }
@@ -791,10 +861,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
             ('history', 'History'),
             ('corrections', 'Corrections'),
           ]
-        : const [
-            ('mine', 'My Attendance'),
-            ('corrections', 'Corrections'),
-          ];
+        : const [('mine', 'My Attendance'), ('corrections', 'Corrections')];
     return Wrap(
       spacing: 8,
       children: [
@@ -811,9 +878,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
   List<Widget> _markView() {
     final role = _user?.role;
     final departments = (role == AppRole.hod || role == AppRole.teacher)
-        ? _departments
-              .where((d) => d['id'] == _user?.departmentId)
-              .toList()
+        ? _departments.where((d) => d['id'] == _user?.departmentId).toList()
         : _departments;
     final courses = _courses
         .where((c) => _deptId == null || c['department_id'] == _deptId)
@@ -847,7 +912,10 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Mark attendance', style: Theme.of(context).textTheme.titleLarge),
+            Text(
+              'Mark attendance',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
             const SizedBox(height: 12),
             ListTile(
               contentPadding: EdgeInsets.zero,
@@ -859,7 +927,9 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
               ),
             ),
             DropdownButtonFormField<String>(
-              initialValue: _deptId,
+              initialValue: departments.any((d) => d['id'] == _deptId)
+                  ? _deptId
+                  : null,
               decoration: const InputDecoration(labelText: 'Department'),
               items: departments
                   .map(
@@ -878,9 +948,16 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                 _marks = {};
               }),
             ),
+            if (departments.isEmpty)
+              _dropdownHint(
+                'No departments found. A department must exist before '
+                'attendance can be marked.',
+              ),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
-              initialValue: _courseId,
+              initialValue: courses.any((c) => c['id'] == _courseId)
+                  ? _courseId
+                  : null,
               decoration: const InputDecoration(labelText: 'Course'),
               items: courses
                   .map(
@@ -898,9 +975,14 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                 _marks = {};
               }),
             ),
+            if (courses.isEmpty)
+              _dropdownHint('No courses found for the selected department.'),
             const SizedBox(height: 12),
             DropdownButtonFormField<int>(
-              initialValue: _semesterNumber,
+              initialValue:
+                  _semesters.any((sem) => sem['number'] == _semesterNumber)
+                  ? _semesterNumber
+                  : null,
               decoration: const InputDecoration(labelText: 'Semester'),
               items: _semesters
                   .map(
@@ -917,9 +999,12 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                 _marks = {};
               }),
             ),
+            if (_semesters.isEmpty) _dropdownHint('No semesters found.'),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
-              initialValue: _divisionId,
+              initialValue: divisions.any((d) => d['id'] == _divisionId)
+                  ? _divisionId
+                  : null,
               decoration: const InputDecoration(labelText: 'Division'),
               items: divisions
                   .map(
@@ -935,9 +1020,13 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                 _marks = {};
               }),
             ),
+            if (divisions.isEmpty)
+              _dropdownHint('No divisions found for the selected course.'),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
-              initialValue: _subjectId,
+              initialValue: subjects.any((sub) => sub['id'] == _subjectId)
+                  ? _subjectId
+                  : null,
               decoration: const InputDecoration(labelText: 'Subject'),
               items: subjects
                   .map(
@@ -953,9 +1042,15 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                 _marks = {};
               }),
             ),
+            if (subjects.isEmpty)
+              _dropdownHint(
+                'No subjects found for the selected course and semester.',
+              ),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
-              initialValue: _lectureId,
+              initialValue: lectures.any((l) => l['id'] == _lectureId)
+                  ? _lectureId
+                  : null,
               decoration: const InputDecoration(
                 labelText: 'Lecture (on the selected date)',
               ),
@@ -978,13 +1073,14 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                 _loadHistory();
               },
             ),
-            if (_divisionId != null && lectures.isEmpty)
-              const Padding(
-                padding: EdgeInsets.only(top: 8),
-                child: Text(
-                  'No lecture is scheduled for this division on the selected date.',
-                  style: TextStyle(color: AppTheme.textSecondary),
-                ),
+            if (lectures.isEmpty)
+              _dropdownHint(
+                _divisionId != null
+                    ? 'No lecture is scheduled for this division on the '
+                          'selected date.'
+                    : 'No lectures are scheduled on the selected date '
+                          'for your scope. Select a division or change '
+                          'the date.',
               ),
           ],
         ),
@@ -1030,8 +1126,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                     'No students in this division.',
                     style: TextStyle(color: AppTheme.textSecondary),
                   ),
-                for (final student in students)
-                  _studentMarkRow(student),
+                for (final student in students) _studentMarkRow(student),
                 const SizedBox(height: 12),
                 SizedBox(
                   width: double.infinity,
@@ -1078,9 +1173,11 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
               ButtonSegment(value: 'excused', label: Text('Leave')),
             ],
             selected: {current},
-            onSelectionChanged: (selection) {
-              setState(() => _marks[id] = selection.first);
-            },
+            onSelectionChanged: _canMark
+                ? (selection) {
+                    setState(() => _marks[id] = selection.first);
+                  }
+                : null,
           ),
         ],
       ),
@@ -1106,10 +1203,15 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Attendance overview', style: Theme.of(context).textTheme.titleLarge),
+            Text(
+              'Attendance overview',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
-              initialValue: _divisionId,
+              initialValue: divisions.any((d) => d['id'] == _divisionId)
+                  ? _divisionId
+                  : null,
               decoration: const InputDecoration(labelText: 'Division'),
               items: divisions
                   .map(
@@ -1124,9 +1226,20 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                 _loadOverview();
               },
             ),
+            if (divisions.isEmpty)
+              _dropdownHint('No divisions found for your scope.'),
           ],
         ),
       ),
+      if (_divisionId == null) ...[
+        const SizedBox(height: 12),
+        AppTheme.card(
+          child: const Text(
+            'Select a division to see its attendance overview.',
+            style: TextStyle(color: AppTheme.textSecondary),
+          ),
+        ),
+      ],
       if (_divisionId != null) ...[
         const SizedBox(height: 12),
         AppTheme.card(
@@ -1134,7 +1247,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Low attendance (below 75%) — ${ _lowStudents.length} students',
+                'Low attendance (below 75%) — ${_lowStudents.length} students',
                 style: Theme.of(context).textTheme.titleMedium,
               ),
               const SizedBox(height: 8),
@@ -1161,10 +1274,12 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('All students', style: Theme.of(context).textTheme.titleMedium),
+              Text(
+                'All students',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
               const SizedBox(height: 8),
-              if (students.isEmpty)
-                const Text('No students in this division.'),
+              if (students.isEmpty) const Text('No students in this division.'),
               for (final s in students)
                 ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -1193,8 +1308,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
             style: TextStyle(color: AppTheme.textSecondary),
           ),
         ),
-      for (final session in _sessions)
-        _sessionCard(session),
+      for (final session in _sessions) _sessionCard(session),
     ];
   }
 
@@ -1220,8 +1334,14 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(title, style: Theme.of(context).textTheme.titleMedium),
-                      Text(subtitle, style: const TextStyle(color: AppTheme.textSecondary)),
+                      Text(
+                        title,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      Text(
+                        subtitle,
+                        style: const TextStyle(color: AppTheme.textSecondary),
+                      ),
                     ],
                   ),
                 ),
@@ -1246,8 +1366,20 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
   }
 
   Future<void> _showSessionRecords(Map<String, dynamic> session) async {
-    final records = await _service.recordsForSession(session['id'] as String);
+    List<Map<String, dynamic>> records;
+    try {
+      records = await _service.recordsForSession(session['id'] as String);
+    } on Exception catch (e) {
+      _showMessage('Could not load session records. $e', isError: true);
+      return;
+    }
     if (!mounted) return;
+    if (!_isStaff) {
+      // Students/parents only ever see their own (or their child's)
+      // record, even inside a session dialog.
+      final myId = _myStudent?['id'];
+      records = records.where((r) => r['student_id'] == myId).toList();
+    }
     final canCorrect = _user?.role == AppRole.principal;
     await showDialog<void>(
       context: context,
@@ -1264,9 +1396,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                     final record = records[index];
                     return ListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        _studentName(record['student_id'] as String),
-                      ),
+                      title: Text(_studentName(record['student_id'] as String)),
                       subtitle: Text(
                         AttendanceStatus.label(
                           record['status'] as String? ?? '',
@@ -1296,7 +1426,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
   }
 
   List<Widget> _correctionsView() {
-    final canReview = _isStaff;
+    final canReview = _canReviewCorrections;
     final pending = _corrections
         .where((c) => c['status'] == 'pending')
         .toList();
@@ -1312,7 +1442,10 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
           ),
         ),
       if (pending.isNotEmpty) ...[
-        Text('Pending requests', style: Theme.of(context).textTheme.titleMedium),
+        Text(
+          'Pending requests',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
         const SizedBox(height: 8),
         for (final c in pending) _correctionCard(c, canReview),
       ],
@@ -1456,8 +1589,7 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
             style: TextStyle(color: AppTheme.textSecondary),
           ),
         ),
-      for (final record in _myRecords.take(30))
-        _myRecordCard(record),
+      for (final record in _myRecords.take(30)) _myRecordCard(record),
     ];
   }
 
@@ -1482,7 +1614,10 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(subject, style: const TextStyle(fontWeight: FontWeight.w600)),
+                  Text(
+                    subject,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
                   Text(
                     session?['date'] as String? ?? '',
                     style: const TextStyle(color: AppTheme.textSecondary),
@@ -1497,11 +1632,13 @@ class _AttendancePageState extends ConsumerState<AttendancePage> {
                   ? AppTheme.success
                   : AppTheme.error,
             ),
-            const SizedBox(width: 8),
-            TextButton(
-              onPressed: () => _requestCorrection(record),
-              child: const Text('Correct'),
-            ),
+            if (_canMark) ...[
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: () => _requestCorrection(record),
+                child: const Text('Correct'),
+              ),
+            ],
           ],
         ),
       ),

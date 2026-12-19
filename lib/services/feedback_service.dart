@@ -45,8 +45,7 @@ class FeedbackService {
       orderBy: 'created_at',
       ascending: false,
     );
-    if (user.role == AppRole.principal ||
-        user.role == AppRole.administrator) {
+    if (user.role == AppRole.principal || user.role == AppRole.administrator) {
       return rows;
     }
     if (user.role == AppRole.student) {
@@ -78,8 +77,7 @@ class FeedbackService {
           : teachers.first['id'] as String;
       return rows
           .where(
-            (f) =>
-                f['teacher_id'] == teacherId || f['created_by'] == user.id,
+            (f) => f['teacher_id'] == teacherId || f['created_by'] == user.id,
           )
           .toList();
     }
@@ -167,7 +165,7 @@ class FeedbackService {
         final avg = ratings.isEmpty
             ? null
             : ratings.fold<double>(0, (a, b) => a + b.toDouble()) /
-                ratings.length;
+                  ratings.length;
         totalRatings += ratings.length;
         ratingSum += ratings.fold<int>(0, (a, b) => a + b.toInt());
         perQuestion.add({
@@ -190,9 +188,7 @@ class FeedbackService {
         });
       }
     }
-    final overall = totalRatings == 0
-        ? null
-        : ratingSum / totalRatings;
+    final overall = totalRatings == 0 ? null : ratingSum / totalRatings;
     return {
       'per_question': perQuestion,
       'overall_average': overall,
@@ -227,8 +223,7 @@ class FeedbackService {
         .whereType<num>()
         .toList();
     if (ratings.isEmpty) return null;
-    return ratings.fold<double>(0, (a, b) => a + b.toDouble()) /
-        ratings.length;
+    return ratings.fold<double>(0, (a, b) => a + b.toDouble()) / ratings.length;
   }
 
   /// CSV text for a form report. Pure function — unit-testable.
@@ -298,9 +293,7 @@ class FeedbackService {
         throw ArgumentError('Question type must be rating or text.');
       }
     }
-    if (opensAt != null &&
-        closesAt != null &&
-        closesAt.isBefore(opensAt)) {
+    if (opensAt != null && closesAt != null && closesAt.isBefore(opensAt)) {
       throw ArgumentError('The closing date must be after the opening date.');
     }
     final form = await _db.insert('feedback_forms', {
@@ -347,11 +340,9 @@ class FeedbackService {
     required Map<String, dynamic> form,
     required bool isActive,
   }) async {
-    final saved = await _db.update(
-      'feedback_forms',
-      form['id'] as String,
-      {'is_active': isActive},
-    );
+    final saved = await _db.update('feedback_forms', form['id'] as String, {
+      'is_active': isActive,
+    });
     await _audit.logChange(
       user: updatedBy,
       recordType: 'feedback_forms',
@@ -364,10 +355,7 @@ class FeedbackService {
   }
 
   /// Deletes a form with its questions and responses.
-  Future<void> deleteForm(
-    Map<String, dynamic> form,
-    User deletedBy,
-  ) async {
+  Future<void> deleteForm(Map<String, dynamic> form, User deletedBy) async {
     final id = form['id'] as String;
     for (final r in await responsesFor(id)) {
       await _db.delete('feedback_responses', r['id'] as String);
@@ -429,7 +417,11 @@ class FeedbackService {
       if (prior.isEmpty) {
         await _db.insert('feedback_responses', row);
       } else {
-        await _db.update('feedback_responses', prior.first['id'] as String, row);
+        await _db.update(
+          'feedback_responses',
+          prior.first['id'] as String,
+          row,
+        );
       }
     }
     final auditId = await _audit.logChange(

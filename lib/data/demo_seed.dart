@@ -295,7 +295,9 @@ class DemoSeed {
       final isBscIt = roll.startsWith('BSCIT');
       final isBcom = roll.startsWith('BCOM');
       rows.add({
-        'id': i == 0 ? demoStudentId : 'student-demo-${(i + 1).toString().padLeft(3, '0')}',
+        'id': i == 0
+            ? demoStudentId
+            : 'student-demo-${(i + 1).toString().padLeft(3, '0')}',
         'user_id': userId,
         'roll_number': roll,
         'division_id': isBscIt
@@ -323,28 +325,72 @@ class DemoSeed {
   /// BSc IT students -> dept-bscit, BCom -> dept-bcom, BMS -> dept-bms.
   static List<Map<String, dynamic>> extraStudentUsers() {
     final names = [
-      ('Diya Sharma', 'diya.sharma@student.sies.edu', 'user-student-002',
-          'dept-bscit'),
-      ('Kabir Patel', 'kabir.patel@student.sies.edu', 'user-student-003',
-          'dept-bscit'),
-      ('Ananya Rao', 'ananya.rao@student.sies.edu', 'user-student-004',
-          'dept-bscit'),
-      ('Rohan Iyer', 'rohan.iyer@student.sies.edu', 'user-student-005',
-          'dept-bcom'),
-      ('Sneha Kulkarni', 'sneha.kulkarni@student.sies.edu', 'user-student-006',
-          'dept-bcom'),
-      ('Vikram Singh', 'vikram.singh@student.sies.edu', 'user-student-007',
-          'dept-bcom'),
-      ('Priya Nair', 'priya.nair@student.sies.edu', 'user-student-008',
-          'dept-bcom'),
-      ('Arjun Desai', 'arjun.desai@student.sies.edu', 'user-student-009',
-          'dept-bms'),
-      ('Ishita Verma', 'ishita.verma@student.sies.edu', 'user-student-010',
-          'dept-bms'),
-      ('Neha Gupta', 'neha.gupta@student.sies.edu', 'user-student-011',
-          'dept-bms'),
-      ('Aditya Joshi', 'aditya.joshi@student.sies.edu', 'user-student-012',
-          'dept-bms'),
+      (
+        'Diya Sharma',
+        'diya.sharma@student.sies.edu',
+        'user-student-002',
+        'dept-bscit',
+      ),
+      (
+        'Kabir Patel',
+        'kabir.patel@student.sies.edu',
+        'user-student-003',
+        'dept-bscit',
+      ),
+      (
+        'Ananya Rao',
+        'ananya.rao@student.sies.edu',
+        'user-student-004',
+        'dept-bscit',
+      ),
+      (
+        'Rohan Iyer',
+        'rohan.iyer@student.sies.edu',
+        'user-student-005',
+        'dept-bcom',
+      ),
+      (
+        'Sneha Kulkarni',
+        'sneha.kulkarni@student.sies.edu',
+        'user-student-006',
+        'dept-bcom',
+      ),
+      (
+        'Vikram Singh',
+        'vikram.singh@student.sies.edu',
+        'user-student-007',
+        'dept-bcom',
+      ),
+      (
+        'Priya Nair',
+        'priya.nair@student.sies.edu',
+        'user-student-008',
+        'dept-bcom',
+      ),
+      (
+        'Arjun Desai',
+        'arjun.desai@student.sies.edu',
+        'user-student-009',
+        'dept-bms',
+      ),
+      (
+        'Ishita Verma',
+        'ishita.verma@student.sies.edu',
+        'user-student-010',
+        'dept-bms',
+      ),
+      (
+        'Neha Gupta',
+        'neha.gupta@student.sies.edu',
+        'user-student-011',
+        'dept-bms',
+      ),
+      (
+        'Aditya Joshi',
+        'aditya.joshi@student.sies.edu',
+        'user-student-012',
+        'dept-bms',
+      ),
     ];
     return names
         .map(
@@ -533,8 +579,7 @@ class DemoSeed {
     {
       'id': 'notice-001',
       'title': 'Semester III Internal Examinations — Timetable Released',
-      'body':
-          'The internal examination timetable for Semester III is now available. Students must report 15 minutes before the scheduled time with their college ID card.',
+      'body': 'The internal examination timetable for Semester III is now available. Students must report 15 minutes before the scheduled time with their college ID card.',
       'author_user_id': 'user-admin-demo',
       'category': 'examination',
       'is_pinned': true,
@@ -545,8 +590,7 @@ class DemoSeed {
     {
       'id': 'notice-002',
       'title': 'Annual Cultural Fest — Auditions Open',
-      'body':
-          'Auditions for the annual cultural fest begin next week. Interested students should register at the student council office.',
+      'body': 'Auditions for the annual cultural fest begin next week. Interested students should register at the student council office.',
       'author_user_id': 'user-admin-demo',
       'category': 'event',
       'is_pinned': false,
@@ -557,8 +601,7 @@ class DemoSeed {
     {
       'id': 'notice-003',
       'title': 'Fee Payment — Second Instalment Due 15 December',
-      'body':
-          'The second instalment of tuition fees for academic year 2026-27 is due on 15 December 2026. Pay online or at the accounts office.',
+      'body': 'The second instalment of tuition fees for academic year 2026-27 is due on 15 December 2026. Pay online or at the accounts office.',
       'author_user_id': 'user-admin-demo',
       'category': 'fees',
       'is_pinned': false,
@@ -682,7 +725,8 @@ class DemoSeed {
           'student_id': sid,
           'status': present ? 'present' : 'absent',
           'marked_by': 'user-teacher-demo',
-          'marked_at': '2026-11-${day.toString().padLeft(2, '0')}T10:00:00.000Z',
+          'marked_at':
+              '2026-11-${day.toString().padLeft(2, '0')}T10:00:00.000Z',
           'created_at': _seedAt.toIso8601String(),
         });
         n++;
@@ -697,8 +741,7 @@ class DemoSeed {
     {
       'id': 'asg-001',
       'title': 'Linked Lists — Implementation and Analysis',
-      'description':
-          'Implement singly and doubly linked lists in Python with insert, delete and search. Submit a PDF report with time-complexity analysis.',
+      'description': 'Implement singly and doubly linked lists in Python with insert, delete and search. Submit a PDF report with time-complexity analysis.',
       'subject_id': 'subj-ds',
       'division_id': 'div-bscit-a',
       'created_by': 'user-teacher-demo',
@@ -711,8 +754,7 @@ class DemoSeed {
     {
       'id': 'asg-002',
       'title': 'ER Diagram and Normalisation — Library Case Study',
-      'description':
-          'Draw the ER diagram for the case study and normalise the schema to 3NF. Submit diagrams and SQL DDL as one PDF.',
+      'description': 'Draw the ER diagram for the case study and normalise the schema to 3NF. Submit diagrams and SQL DDL as one PDF.',
       'subject_id': 'subj-dbms',
       'division_id': 'div-bscit-a',
       'created_by': 'user-teacher-demo',
@@ -731,8 +773,7 @@ class DemoSeed {
       'student_id': demoStudentId,
       'file_url': null,
       'file_name': 'aarav-linked-lists.pdf',
-      'text_answer':
-          'Implemented singly and doubly linked lists with all operations and complexity analysis.',
+      'text_answer': 'Implemented singly and doubly linked lists with all operations and complexity analysis.',
       'submitted_at': '2026-12-05T18:30:00.000Z',
       'marks_obtained': 18,
       'feedback': 'Good implementation. The delete-from-middle analysis could be deeper.',
@@ -850,8 +891,7 @@ class DemoSeed {
       'id': 'q-003',
       'examination_id': 'exam-002',
       'question_bank_id': null,
-      'question_text':
-          'Write one line of Python that creates a list of squares of numbers 1 to 5.',
+      'question_text': 'Write one line of Python that creates a list of squares of numbers 1 to 5.',
       'question_type': 'short_answer',
       'options': null,
       'correct_answer': null,
@@ -883,7 +923,11 @@ class DemoSeed {
       'id': 'esub-001',
       'examination_id': 'exam-002',
       'student_id': demoStudentId,
-      'answers': {'q-001': 'def', 'q-002': 'False', 'q-003': '[x*x for x in range(1, 6)]'},
+      'answers': {
+        'q-001': 'def',
+        'q-002': 'False',
+        'q-003': '[x*x for x in range(1, 6)]',
+      },
       'auto_marks': 4,
       'descriptive_marks': 5,
       'flagged_for_review': false,
@@ -914,18 +958,17 @@ class DemoSeed {
         'published_at': '2026-12-13T09:00:00.000Z',
         'created_at': _seedAt.toIso8601String(),
       };
-    }).toList()
-      ..add({
-        'id': 'eres-online-001',
-        'examination_id': 'exam-002',
-        'student_id': demoStudentId,
-        'marks_obtained': 9,
-        'grade': null,
-        'remarks': 'Descriptive answer evaluated by teacher.',
-        'published': true,
-        'published_at': '2026-12-14T12:00:00.000Z',
-        'created_at': _seedAt.toIso8601String(),
-      });
+    }).toList()..add({
+      'id': 'eres-online-001',
+      'examination_id': 'exam-002',
+      'student_id': demoStudentId,
+      'marks_obtained': 9,
+      'grade': null,
+      'remarks': 'Descriptive answer evaluated by teacher.',
+      'published': true,
+      'published_at': '2026-12-14T12:00:00.000Z',
+      'created_at': _seedAt.toIso8601String(),
+    });
   }
 
   /// One open anonymous feedback form for Data Structures.
@@ -933,8 +976,7 @@ class DemoSeed {
     {
       'id': 'fb-001',
       'title': 'Faculty Feedback — Data Structures (Sem III)',
-      'description':
-          'Share your feedback on the teaching of Data Structures this semester. Responses are anonymous.',
+      'description': 'Share your feedback on the teaching of Data Structures this semester. Responses are anonymous.',
       'teacher_id': 'teacher-demo-001',
       'subject_id': 'subj-ds',
       'academic_year_id': 'ay-2026-27',
@@ -959,7 +1001,8 @@ class DemoSeed {
     {
       'id': 'fbq-002',
       'form_id': 'fb-001',
-      'question_text': 'The teacher is punctual and completes the syllabus on time.',
+      'question_text':
+          'The teacher is punctual and completes the syllabus on time.',
       'question_type': 'rating',
       'sort_order': 1,
       'created_at': _seedAt.toIso8601String(),
@@ -975,7 +1018,8 @@ class DemoSeed {
     {
       'id': 'fbq-004',
       'form_id': 'fb-001',
-      'question_text': 'Any suggestions to improve the teaching of this subject?',
+      'question_text':
+          'Any suggestions to improve the teaching of this subject?',
       'question_type': 'text',
       'sort_order': 3,
       'created_at': _seedAt.toIso8601String(),
@@ -1023,8 +1067,7 @@ class DemoSeed {
     {
       'id': 'evt-001',
       'title': 'Annual Cultural Fest — SIES Utsav',
-      'description':
-          'Three days of music, dance, drama and art. Inter-college competitions and the annual day celebration.',
+      'description': 'Three days of music, dance, drama and art. Inter-college competitions and the annual day celebration.',
       'event_type': 'cultural',
       'venue': 'College Auditorium',
       'starts_at': '2026-12-20T09:00:00.000Z',
@@ -1038,8 +1081,7 @@ class DemoSeed {
     {
       'id': 'evt-002',
       'title': 'Tech Talk — Careers in Data Science',
-      'description':
-          'Guest lecture by an industry data scientist on careers, skills and interview preparation.',
+      'description': 'Guest lecture by an industry data scientist on careers, skills and interview preparation.',
       'event_type': 'academic',
       'venue': 'Seminar Hall',
       'starts_at': '2026-12-16T14:00:00.000Z',

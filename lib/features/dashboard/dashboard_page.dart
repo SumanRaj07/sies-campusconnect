@@ -25,8 +25,23 @@ import '../../widgets/app_shell.dart';
 /// Scoping: Principal/Administrator see the whole college; HOD/Teacher
 /// see only their department; Student sees only their own records;
 /// Parent sees only their own child's records.
-class DashboardPage extends StatelessWidget {
+class DashboardPage extends StatefulWidget {
   const DashboardPage({super.key});
+
+  @override
+  State<DashboardPage> createState() => _DashboardPageState();
+}
+
+class _DashboardPageState extends State<DashboardPage> {
+  late Future<_DashboardData> _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _load();
+  }
+
+  void _retry() => setState(() => _future = _load());
 
   Future<_DashboardData> _load() async {
     final db = DatabaseService.instance;
@@ -51,9 +66,13 @@ class DashboardPage extends StatelessWidget {
     final logbook = await db.fetchAll('faculty_logbooks');
     final assignments = await db.fetchAll('assignments');
     final submissions = await db.fetchAll('assignment_submissions');
-    final auditLogs = role == AppRole.principal ||
-            role == AppRole.administrator
-        ? await db.fetchAll('audit_logs', orderBy: 'created_at', ascending: false, limit: 8)
+    final auditLogs = role == AppRole.principal || role == AppRole.administrator
+        ? await db.fetchAll(
+            'audit_logs',
+            orderBy: 'created_at',
+            ascending: false,
+            limit: 8,
+          )
         : <Map<String, dynamic>>[];
 
     final courseDept = {
@@ -83,7 +102,18 @@ class DashboardPage extends StatelessWidget {
       final mine = students.where((s) => s['user_id'] == user.id).toList();
       ownStudentId = mine.isEmpty ? null : mine.first['id'] as String;
       scopedStudents = mine;
-      if (ownStudentId != null) {
+      // Students never see faculty-wide figures.
+      scopedTeachers = [];
+      if (ownStudentId == null) {
+        // No linked student record: show nothing rather than falling
+        // back to college-wide data.
+        scopedSchedules = [];
+        scopedAttendance = [];
+        scopedFeeRows = [];
+        scopedSyllabus = [];
+        scopedResults = [];
+        scopedExams = [];
+      } else {
         final divisionId = mine.first['division_id'] as String;
         scopedSchedules = schedules
             .where((s) => s['division_id'] == divisionId)
@@ -107,6 +137,8 @@ class DashboardPage extends StatelessWidget {
     } else if (role == AppRole.parent) {
       final child = await auth.childOfParent(user.id);
       ownStudentId = child?.id;
+      // Parents never see faculty-wide figures.
+      scopedTeachers = [];
       if (child != null) {
         scopedStudents = [child.toJson()];
         scopedSchedules = schedules
@@ -171,6 +203,10 @@ class DashboardPage extends StatelessWidget {
           scopedSyllabus = syllabusProgress
               .where((p) => p['teacher_id'] == ownTeacherId)
               .toList();
+        } else {
+          // No linked teacher record: no lectures/syllabus of others.
+          scopedSchedules = [];
+          scopedSyllabus = [];
         }
         final myDivisionIds = scopedSchedules
             .map((s) => s['division_id'] as String)
@@ -192,14 +228,26 @@ class DashboardPage extends StatelessWidget {
             .where((e) => deptDivisionIds.contains(e['division_id']))
             .toList();
       }
+    } else if (AuthService.isDepartmentScoped(role)) {
+      // HOD/Teacher without a department: never fall back to
+      // college-wide data.
+      scopedStudents = [];
+      scopedTeachers = [];
+      scopedSchedules = [];
+      scopedAttendance = [];
+      scopedFeeRows = [];
+      scopedSyllabus = [];
+      scopedResults = [];
+      scopedExams = [];
     }
 
-    final todaysLectures = scopedSchedules
-        .where((s) => s['day_of_week'] == todayWeekday)
-        .toList()
-      ..sort(
-        (a, b) => (a['start_time'] as String).compareTo(b['start_time'] as String),
-      );
+    final todaysLectures =
+        scopedSchedules.where((s) => s['day_of_week'] == todayWeekday).toList()
+          ..sort(
+            (a, b) => (a['start_time'] as String).compareTo(
+              b['start_time'] as String,
+            ),
+          );
 
     final totalAttendance = scopedAttendance.length;
     final present = scopedAttendance
@@ -212,17 +260,21 @@ class DashboardPage extends StatelessWidget {
     // ---- Fees ----
     final feeSummary = FeeService.collectionSummary(scopedFeeRows);
 
-    // ---- Active admissions ----
-    final activeAdmissions = admissions
-        .where((a) => a['is_deleted'] != true)
-        .where(
-          (a) => a['status'] != 'enrolled' && a['status'] != 'rejected',
-        )
-        .length;
+    // ---- Active admissions (principal/administrator only) ----
+    final activeAdmissions = AuthService.canManage(role)
+        ? admissions
+              .where((a) => a['is_deleted'] != true)
+              .where(
+                (a) => a['status'] != 'enrolled' && a['status'] != 'rejected',
+              )
+              .length
+        : 0;
 
-    // ---- Department-wise attendance ----
+    // ---- Department-wise attendance (staff only; students/parents
+    // see only their own/child's attendance above) ----
     final deptAttendance = <(String, double)>[];
     for (final dept in departments) {
+      if (!AuthService.isStaff(role)) break;
       if (role != AppRole.principal &&
           role != AppRole.administrator &&
           dept['id'] != user.departmentId) {
@@ -241,12 +293,16 @@ class DashboardPage extends StatelessWidget {
           .toList();
       if (records.isEmpty) continue;
       final p = records.where((a) => a['status'] == 'present').length;
-      deptAttendance.add((dept['code'] as String? ?? dept['name'] as String, p * 100 / records.length));
+      deptAttendance.add((
+        dept['code'] as String? ?? dept['name'] as String,
+        p * 100 / records.length,
+      ));
     }
 
     // ---- Subject-wise attendance (via sessions -> schedules) ----
     final sessionSchedule = {
-      for (final s in sessions) s['id'] as String: s['lecture_schedule_id'] as String?,
+      for (final s in sessions)
+        s['id'] as String: s['lecture_schedule_id'] as String?,
     };
     final scheduleSubject = {
       for (final s in schedules) s['id'] as String: s['subject_id'] as String,
@@ -263,27 +319,27 @@ class DashboardPage extends StatelessWidget {
         entry.$2 + (a['status'] == 'present' ? 1 : 0),
       );
     }
-    final subjectAttendance = subjectTotals.entries
-        .map(
-          (e) => (
-            subjectNames[e.key] ?? e.key,
-            e.value.$2 * 100 / e.value.$1,
-          ),
-        )
-        .toList()
-      ..sort((a, b) => b.$2.compareTo(a.$2));
+    final subjectAttendance =
+        subjectTotals.entries
+            .map(
+              (e) =>
+                  (subjectNames[e.key] ?? e.key, e.value.$2 * 100 / e.value.$1),
+            )
+            .toList()
+          ..sort((a, b) => b.$2.compareTo(a.$2));
 
-    // ---- Syllabus completion ----
-    final syllabusPct = scopedSyllabus.isEmpty
+    // ---- Syllabus completion (hidden for roles denied the syllabus
+    // module, e.g. parents) ----
+    final syllabusPct =
+        scopedSyllabus.isEmpty ||
+            !AuthService.canAccess(role, AppModule.syllabus)
         ? null
         : scopedSyllabus.where((p) => p['status'] == 'completed').length *
-            100 /
-            scopedSyllabus.length;
+              100 /
+              scopedSyllabus.length;
 
     // ---- Exam performance ----
-    final examById = {
-      for (final e in examinations) e['id'] as String: e,
-    };
+    final examById = {for (final e in examinations) e['id'] as String: e};
     double? examAvgPct;
     if (scopedResults.isNotEmpty) {
       var sum = 0.0;
@@ -302,9 +358,15 @@ class DashboardPage extends StatelessWidget {
       if (count > 0) examAvgPct = sum / count;
     }
 
-    // ---- Low attendance students (< 75%) ----
+    // ---- Low attendance students (< 75%; principal/administrator/HOD
+    // only — never computed for teacher/student/parent) ----
     final lowAttendance = <(String, double)>[];
-    for (final s in scopedStudents) {
+    final showLowAttendance =
+        AuthService.canManage(role) || role == AppRole.hod;
+    for (final s
+        in showLowAttendance
+            ? scopedStudents
+            : const <Map<String, dynamic>>[]) {
       final records = attendance
           .where((a) => a['student_id'] == s['id'])
           .toList();
@@ -323,13 +385,17 @@ class DashboardPage extends StatelessWidget {
 
     // ---- Upcoming examinations ----
     final now = DateTime.now();
-    final upcomingExams = scopedExams.where((e) {
-      final scheduled = DateTime.tryParse(e['scheduled_at'] as String? ?? '');
-      return scheduled != null && !scheduled.isBefore(now);
-    }).toList()
-      ..sort(
-        (a, b) => (a['scheduled_at'] as String).compareTo(b['scheduled_at'] as String),
-      );
+    final upcomingExams =
+        scopedExams.where((e) {
+          final scheduled = DateTime.tryParse(
+            e['scheduled_at'] as String? ?? '',
+          );
+          return scheduled != null && !scheduled.isBefore(now);
+        }).toList()..sort(
+          (a, b) => (a['scheduled_at'] as String).compareTo(
+            b['scheduled_at'] as String,
+          ),
+        );
 
     // ---- Monthly attendance trend ----
     final monthlyTotals = <String, (int, int)>{};
@@ -392,14 +458,12 @@ class DashboardPage extends StatelessWidget {
           }
         }
       }
-      final myResults = scopedResults
-          .where((r) => r['published'] == true)
-          .toList()
-        ..sort(
-          (a, b) => (b['created_at'] as String? ?? '').compareTo(
-            a['created_at'] as String? ?? '',
-          ),
-        );
+      final myResults =
+          scopedResults.where((r) => r['published'] == true).toList()..sort(
+            (a, b) => (b['created_at'] as String? ?? '').compareTo(
+              a['created_at'] as String? ?? '',
+            ),
+          );
       for (final r in myResults.take(5)) {
         final exam = examById[r['examination_id'] as String? ?? ''];
         if (exam == null) continue;
@@ -455,12 +519,11 @@ class DashboardPage extends StatelessWidget {
       userName: user.fullName,
       totalStudents: scopedStudents.length,
       totalTeachers: scopedTeachers.length,
-      totalDepartments: role == AppRole.principal ||
-              role == AppRole.administrator
+      totalDepartments:
+          role == AppRole.principal || role == AppRole.administrator
           ? departments.length
           : 1,
-      totalCourses: role == AppRole.principal ||
-              role == AppRole.administrator
+      totalCourses: role == AppRole.principal || role == AppRole.administrator
           ? courses.length
           : courses
                 .where((c) => c['department_id'] == user.departmentId)
@@ -500,7 +563,7 @@ class DashboardPage extends StatelessWidget {
     return AppShell(
       title: 'Dashboard',
       body: FutureBuilder<_DashboardData>(
-        future: _load(),
+        future: _future,
         builder: (context, snapshot) {
           if (snapshot.connectionState == ConnectionState.waiting) {
             return const Center(child: CircularProgressIndicator());
@@ -509,17 +572,28 @@ class DashboardPage extends StatelessWidget {
             return Center(
               child: Padding(
                 padding: AppTheme.pagePadding,
-                child: Text(
-                  'Could not load the dashboard. '
-                  'Check your connection and try again.',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(color: AppTheme.error),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      'Could not load the dashboard. '
+                      'Check your connection and try again.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: AppTheme.error),
+                    ),
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: _retry,
+                      child: const Text('Retry'),
+                    ),
+                  ],
                 ),
               ),
             );
           }
           final data = snapshot.data!;
-          final dateLabel = DateFormat('EEEE, d MMMM yyyy').format(DateTime.now());
+          final dateLabel = DateFormat('EEEE, d MMMM yyyy')
+              .format(DateTime.now());
           final role = data.role;
           return SingleChildScrollView(
             padding: AppTheme.pagePadding,
@@ -535,6 +609,17 @@ class DashboardPage extends StatelessWidget {
                   style: const TextStyle(color: AppTheme.textSecondary),
                 ),
                 const SizedBox(height: 16),
+                if ((role == AppRole.student || role == AppRole.parent) &&
+                    data.ownStudentId == null) ...[
+                  AppTheme.card(
+                    child: const Text(
+                      'No student record is linked to your account yet. '
+                      'Please contact the administrator.',
+                      style: TextStyle(color: AppTheme.textSecondary),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                ],
                 GridView.count(
                   crossAxisCount: 2,
                   shrinkWrap: true,
@@ -543,26 +628,33 @@ class DashboardPage extends StatelessWidget {
                   mainAxisSpacing: 12,
                   childAspectRatio: 1.6,
                   children: [
-                    _StatCard(
-                      label: 'Students',
-                      value: '${data.totalStudents}',
-                      icon: Icons.people_outlined,
-                    ),
-                    _StatCard(
-                      label: 'Teachers',
-                      value: '${data.totalTeachers}',
-                      icon: Icons.school_outlined,
-                    ),
-                    _StatCard(
-                      label: 'Departments',
-                      value: '${data.totalDepartments}',
-                      icon: Icons.account_balance_outlined,
-                    ),
-                    _StatCard(
-                      label: 'Courses',
-                      value: '${data.totalCourses}',
-                      icon: Icons.menu_book_outlined,
-                    ),
+                    // College/department totals are staff figures:
+                    // students and parents only ever see their own or
+                    // their child's numbers.
+                    if (AuthService.canAccess(role, AppModule.students))
+                      _StatCard(
+                        label: 'Students',
+                        value: '${data.totalStudents}',
+                        icon: Icons.people_outlined,
+                      ),
+                    if (AuthService.canAccess(role, AppModule.faculty))
+                      _StatCard(
+                        label: 'Teachers',
+                        value: '${data.totalTeachers}',
+                        icon: Icons.school_outlined,
+                      ),
+                    if (AuthService.isStaff(role))
+                      _StatCard(
+                        label: 'Departments',
+                        value: '${data.totalDepartments}',
+                        icon: Icons.account_balance_outlined,
+                      ),
+                    if (AuthService.isStaff(role))
+                      _StatCard(
+                        label: 'Courses',
+                        value: '${data.totalCourses}',
+                        icon: Icons.menu_book_outlined,
+                      ),
                     if (role == AppRole.principal ||
                         role == AppRole.administrator)
                       _StatCard(
@@ -582,11 +674,24 @@ class DashboardPage extends StatelessWidget {
                         value: '${data.pendingAttendance}',
                         icon: Icons.pending_actions_outlined,
                       ),
-                    if (role == AppRole.student || role == AppRole.parent)
+                    // Assignments module is denied for parents.
+                    if (role == AppRole.student)
                       _StatCard(
                         label: 'Pending assignments',
                         value: '${data.pendingAssignments}',
                         icon: Icons.task_outlined,
+                      ),
+                    if (role == AppRole.student || role == AppRole.parent)
+                      _StatCard(
+                        label: "Today's lectures",
+                        value: '${data.todaysLectures.length}',
+                        icon: Icons.class_outlined,
+                      ),
+                    if (role == AppRole.student || role == AppRole.parent)
+                      _StatCard(
+                        label: 'Upcoming examinations',
+                        value: '${data.upcomingExams.length}',
+                        icon: Icons.assignment_outlined,
                       ),
                   ],
                 ),
@@ -614,9 +719,7 @@ class DashboardPage extends StatelessWidget {
                         Text(
                           '${data.attendancePresent} present out of '
                           '${data.attendanceMarked} marked records.',
-                          style: const TextStyle(
-                            color: AppTheme.textSecondary,
-                          ),
+                          style: const TextStyle(color: AppTheme.textSecondary),
                         ),
                         const SizedBox(height: 8),
                         LinearProgressIndicator(
@@ -632,20 +735,14 @@ class DashboardPage extends StatelessWidget {
                 if (data.deptAttendance.isNotEmpty) ...[
                   _SectionTitle('Department-wise attendance'),
                   AppTheme.card(
-                    child: _BarChart(
-                      data: data.deptAttendance,
-                      height: 200,
-                    ),
+                    child: _BarChart(data: data.deptAttendance, height: 200),
                   ),
                   const SizedBox(height: 16),
                 ],
                 if (data.subjectAttendance.isNotEmpty) ...[
                   _SectionTitle('Subject-wise attendance'),
                   AppTheme.card(
-                    child: _BarChart(
-                      data: data.subjectAttendance,
-                      height: 200,
-                    ),
+                    child: _BarChart(data: data.subjectAttendance, height: 200),
                   ),
                   const SizedBox(height: 16),
                 ],
@@ -750,48 +847,45 @@ class DashboardPage extends StatelessWidget {
                   ),
                   const SizedBox(height: 16),
                 ],
-                if (role == AppRole.student || role == AppRole.parent)
-                  ...[
-                    if (data.latestResults.isNotEmpty) ...[
-                      _SectionTitle('Latest results'),
-                      AppTheme.card(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            for (final r in data.latestResults)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 6),
-                                child: Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(r['title'] as String),
+                if (role == AppRole.student || role == AppRole.parent) ...[
+                  if (data.latestResults.isNotEmpty) ...[
+                    _SectionTitle('Latest results'),
+                    AppTheme.card(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final r in data.latestResults)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 6),
+                              child: Row(
+                                children: [
+                                  Expanded(child: Text(r['title'] as String)),
+                                  Text(
+                                    '${(r['marks'] as double).toStringAsFixed(1)} / ${(r['total'] as double).toStringAsFixed(0)} '
+                                    '(${(r['pct'] as double).toStringAsFixed(1)}%)',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w600,
                                     ),
-                                    Text(
-                                      '${(r['marks'] as double).toStringAsFixed(1)} / ${(r['total'] as double).toStringAsFixed(0)} '
-                                      '(${(r['pct'] as double).toStringAsFixed(1)}%)',
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                                  ),
+                                ],
                               ),
-                          ],
-                        ),
+                            ),
+                        ],
                       ),
-                      const SizedBox(height: 16),
-                    ],
-                    if (data.feeOutstanding > 0 || data.feeCollected > 0) ...[
-                      _SectionTitle('Fees'),
-                      AppTheme.card(
-                        child: Text(
-                          'Outstanding balance: Rs ${NumberFormat('#,##0.00').format(data.feeOutstanding)}',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                    ],
+                    ),
+                    const SizedBox(height: 16),
                   ],
+                  if (data.feeOutstanding > 0 || data.feeCollected > 0) ...[
+                    _SectionTitle('Fees'),
+                    AppTheme.card(
+                      child: Text(
+                        'Outstanding balance: Rs ${NumberFormat('#,##0.00').format(data.feeOutstanding)}',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                ],
                 if (role == AppRole.hod && data.facultyActivity.isNotEmpty) ...[
                   _SectionTitle('Faculty activity (logbook entries)'),
                   AppTheme.card(
@@ -885,9 +979,7 @@ class DashboardPage extends StatelessWidget {
                             padding: const EdgeInsets.only(bottom: 6),
                             child: Row(
                               children: [
-                                Expanded(
-                                  child: Text(exam['title'] as String),
-                                ),
+                                Expanded(child: Text(exam['title'] as String)),
                                 Text(
                                   DateFormat('d MMM yyyy').format(
                                     DateTime.tryParse(
@@ -914,29 +1006,33 @@ class DashboardPage extends StatelessWidget {
                   ),
                   const SizedBox(height: 16),
                 ],
-                if (data.latestNotices.isNotEmpty) ...[
-                  _SectionTitle('Recent notices'),
-                  AppTheme.card(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        for (final n in data.latestNotices)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 6),
-                            child: Text(
-                              n['title'] as String,
-                              style: Theme.of(context).textTheme.bodyMedium,
-                            ),
+                _SectionTitle('Recent notices'),
+                AppTheme.card(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (data.latestNotices.isEmpty)
+                        const Text(
+                          'No notices published yet.',
+                          style: TextStyle(color: AppTheme.textSecondary),
+                        ),
+                      for (final n in data.latestNotices)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: Text(
+                            n['title'] as String,
+                            style: Theme.of(context).textTheme.bodyMedium,
                           ),
+                        ),
+                      if (data.latestNotices.isNotEmpty)
                         Text(
                           '${data.noticeCount} notices published in total.',
                           style: const TextStyle(color: AppTheme.textSecondary),
                         ),
-                      ],
-                    ),
+                    ],
                   ),
-                  const SizedBox(height: 16),
-                ],
+                ),
+                const SizedBox(height: 16),
                 if (data.recentActivities.isNotEmpty) ...[
                   _SectionTitle('Recent activities'),
                   AppTheme.card(

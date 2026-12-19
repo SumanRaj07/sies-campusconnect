@@ -127,8 +127,7 @@ class AdmissionService {
         .whereType<String>()
         .toList();
     final row = await _db.insert('admissions', {
-      'application_number':
-          nextApplicationNumber(DateTime.now().year, numbers),
+      'application_number': nextApplicationNumber(DateTime.now().year, numbers),
       'applicant_name': applicantName.trim(),
       'email': email.trim().toLowerCase(),
       'phone': phone.trim(),
@@ -188,9 +187,7 @@ class AdmissionService {
       recordType: 'admissions',
       recordId: id,
       action: 'update',
-      oldValue: {
-        for (final k in changes.keys) k: application[k],
-      },
+      oldValue: {for (final k in changes.keys) k: application[k]},
       newValue: changes,
     );
   }
