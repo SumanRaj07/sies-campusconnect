@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -10,6 +11,21 @@ import '../data/demo_seed.dart';
 
 /// Sync state of the local store against Supabase.
 enum SyncStatus { synced, pending, offline }
+
+/// Generates a random UUID (version 4).
+///
+/// Every table's `id` column is a Postgres `uuid`, so new rows must carry
+/// a real UUID — a readable id like `users-1797677391923` is rejected by
+/// the database (error 22P02) and nothing saves.
+String newUuid() {
+  final random = Random.secure();
+  final bytes = List<int>.generate(16, (_) => random.nextInt(256));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10xx
+  final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+      '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+}
 
 /// Data access for SIES CampusConnect.
 ///
@@ -316,10 +332,7 @@ class DatabaseService extends ChangeNotifier {
     await prefs.setString(_kPendingOps, jsonEncode(ops));
   }
 
-  String _newId(String table) {
-    final stamp = DateTime.now().millisecondsSinceEpoch;
-    return '$table-$stamp';
-  }
+  String _newId(String table) => newUuid();
 
   /// Resets the demo store back to the seed data. Demo mode only.
   Future<void> resetDemoData() async {

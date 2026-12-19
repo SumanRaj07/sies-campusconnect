@@ -144,7 +144,7 @@ class NotificationService extends ChangeNotifier {
     String? recordId,
   }) async {
     final notification = AppNotification(
-      id: 'notif-${DateTime.now().millisecondsSinceEpoch}',
+      id: newUuid(),
       userId: userId,
       title: title,
       body: body,
